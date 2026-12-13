@@ -106,4 +106,11 @@ assert.equal(salesAudit.details.find(x=>x.slipId==='S300').shipperAmount,null);
 delete salesSnapshot.materialization.current_batches.SHIPPER_AREA;
 assert.equal(win.CANONICAL_ROUTE_LEDGER._internal.build(salesSnapshot,'202606').diagnostics.salesReconciliation.available,false);
 
+salesSnapshot.materialization.current_batches.SHIPPER_AREA=true;
+delete salesSnapshot.entities.RECONCILIATION_RESULT;
+const missingResults=win.CANONICAL_ROUTE_LEDGER._internal.build(salesSnapshot,'202606').diagnostics.salesReconciliation;
+assert.equal(missingResults.available,false);
+assert.equal(missingResults.details.length,0);
+assert.match(auditUi,/照合結果未生成（帳票登録済み）/);
+
 console.log('Canonical allocation audit passed');
