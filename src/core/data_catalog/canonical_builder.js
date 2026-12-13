@@ -658,6 +658,7 @@
         difference,
         ratio,
         status,
+        source_presence: hasWorker && hasShipper ? 'BOTH' : hasWorker ? 'WORKER_ONLY' : hasShipper ? 'SHIPPER_ONLY' : 'NEITHER',
       });
     }
 
