@@ -966,6 +966,12 @@
             '金額一致 '+fmt(reconciliation.exact)+'件 / 金額不一致 '+fmt(reconciliation.variance)+'件 / 作業者別のみ '+fmt(reconciliation.workerOnly)+'件 / 荷主別のみ '+fmt(reconciliation.shipperOnly)+'件 / 両帳票なし '+fmt(reconciliation.neither)+'件 / 判定不能 '+fmt(reconciliation.unknown)+'件</details>');
         }
       }
+      if(reconciliation?.available && reconciliation.details?.length){
+        const amount=v=>v==null?'未取得':fmt(v)+'円';
+        const labels={BOTH:'両帳票あり',WORKER_ONLY:'作業者別のみ',SHIPPER_ONLY:'荷主別のみ',NEITHER:'両帳票なし',UNKNOWN:'判定不能'};
+        notices.push('<details class="msg msg-info"><summary>売上照合の差異明細を表示（'+fmt(reconciliation.details.length)+'件）</summary>'+
+          reconciliation.details.map(x=>esc(x.slipNo||'原票番号不明')+' / 荷主 '+esc(x.shipperCode||'未取得')+' / '+esc(labels[x.presence]||'判定不能')+' / 作業者別 '+amount(x.workerAmount)+' / 荷主別 '+amount(x.shipperAmount)+' / 差額（荷主別－作業者別） '+amount(x.difference)).join('<hr>')+'</details>');
+      }
       const allocationAudits=diag.allocationAudit||[];
       const allocationAssigned=allocationAudits.reduce((sum,a)=>sum+(a.assignedCount||0),0);
       const allocationUnassigned=allocationAudits.reduce((sum,a)=>sum+(a.unassignedCount||0),0);
