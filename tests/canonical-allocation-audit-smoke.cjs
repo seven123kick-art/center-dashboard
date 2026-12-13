@@ -84,4 +84,26 @@ assert.equal(typeof uiWindow.ROUTE_ANALYSIS_UI.exportSalesReconciliationCsv,'fun
 uiWindow.ROUTE_ANALYSIS_UI.exportSalesReconciliationCsv();
 assert.equal(exported.length,0);
 
+const salesSnapshot=JSON.parse(JSON.stringify(snapshot));
+salesSnapshot.materialization.current_batches.WORKER_SALES=true;
+salesSnapshot.materialization.current_batches.SHIPPER_AREA=true;
+const rec=(target_id,source_presence,status,left_value,right_value,difference)=>({metric:'SALES_AMOUNT',target_id,source_presence,status,left_value,right_value,difference});
+salesSnapshot.entities.RECONCILIATION_RESULT=[
+ rec('S100','BOTH','EXACT',0,0,0),
+ rec('S200','BOTH','SOURCE_VARIANCE',100,0,-100),
+ rec('S300','WORKER_ONLY','SINGLE_SOURCE',0,null,null),
+ rec('S400','SHIPPER_ONLY','SINGLE_SOURCE',null,0,null),
+ rec('S500','NEITHER','SINGLE_SOURCE',null,null,null),
+ rec('S600',undefined,'SINGLE_SOURCE',null,null,null)
+];
+const salesAudit=win.CANONICAL_ROUTE_LEDGER._internal.build(salesSnapshot,'202606').diagnostics.salesReconciliation;
+assert.equal(salesAudit.available,true);
+for(const key of ['exact','variance','workerOnly','shipperOnly','neither','unknown'])assert.equal(salesAudit[key],1,key);
+assert.equal(salesAudit.details.length,5);
+assert.equal(salesAudit.details.find(x=>x.slipId==='S200').difference,-100);
+assert.equal(salesAudit.details.find(x=>x.slipId==='S300').workerAmount,0);
+assert.equal(salesAudit.details.find(x=>x.slipId==='S300').shipperAmount,null);
+delete salesSnapshot.materialization.current_batches.SHIPPER_AREA;
+assert.equal(win.CANONICAL_ROUTE_LEDGER._internal.build(salesSnapshot,'202606').diagnostics.salesReconciliation.available,false);
+
 console.log('Canonical allocation audit passed');
