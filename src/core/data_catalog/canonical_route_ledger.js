@@ -231,6 +231,21 @@
       skdl0001:false
     };
 
+    // Read-only reconciliation summary; never use it to adjust route revenue.
+    const salesReconciliation={available:hasWorkerSales&&hasShipperArea,exact:0,variance:0,workerOnly:0,shipperOnly:0,neither:0,unknown:0};
+    if(salesReconciliation.available){
+      for(const item of arr(e.RECONCILIATION_RESULT)){
+        if(item.metric!=='SALES_AMOUNT')continue;
+        const presence=item.source_presence;
+        if(presence==='BOTH'&&item.status==='EXACT')salesReconciliation.exact++;
+        else if(presence==='BOTH'&&item.status==='SOURCE_VARIANCE')salesReconciliation.variance++;
+        else if(presence==='WORKER_ONLY')salesReconciliation.workerOnly++;
+        else if(presence==='SHIPPER_ONLY')salesReconciliation.shipperOnly++;
+        else if(presence==='NEITHER')salesReconciliation.neither++;
+        else salesReconciliation.unknown++;
+      }
+    }
+
     const routeSlipTotal=rows.reduce((a,r)=>a+r.listedCount,0);
     const salesLinkedSlipTotal=rows
       .filter(r=>r.salesStatus==='KNOWN')
@@ -244,6 +259,7 @@
       diagnostics:{
         ym:period,
         allocationAudit,
+        salesReconciliation,
         sourceStatus,
         routeCount:rows.length,
         routeSlipTotal,
