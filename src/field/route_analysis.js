@@ -883,11 +883,32 @@
     URL.revokeObjectURL(url);
   }
 
+  function buildSalesReconciliationCsv(details){
+    const safe=v=>{
+      let value=String(v??'');
+      if(typeof v!=='number' && /^[\s\u0000-\u001f]*[=+@-]/.test(value))value="'"+value;
+      return '"'+value.replace(/"/g,'""')+'"';
+    };
+    const rows=[['原票番号','原票ID','荷主コード','帳票存在状況','照合判定','作業者別売上','荷主別売上','差額（荷主別－作業者別）']];
+    details.forEach(x=>rows.push([x.slipNo,x.slipId,x.shipperCode,x.presence,x.status,x.workerAmount,x.shipperAmount,x.difference]));
+    return '\uFEFF'+rows.map(row=>row.map(safe).join(',')).join('\r\n');
+  }
+  function exportSalesReconciliationCsv(){
+    if(!latestSalesReconciliation.length)return;
+    const blob=new Blob([buildSalesReconciliationCsv(latestSalesReconciliation)],{type:'text/csv;charset=utf-8;'});
+    const url=URL.createObjectURL(blob);
+    const link=document.createElement('a');
+    link.href=url;link.download='sales_reconciliation_'+latestAllocationMonth+'.csv';
+    document.body.appendChild(link);link.click();link.remove();
+    URL.revokeObjectURL(url);
+  }
+  let latestSalesReconciliation=[];
   let latestAllocationAudit=[];
   let latestAllocationMonth='';
   let renderToken=0;
   async function render(){
     const token=++renderToken;
+    latestSalesReconciliation=[];
     setup();
     const sel=document.getElementById('route-ym-select');
     const legacyMonths=window.LEDGER?.availableMonths ? LEDGER.availableMonths() : [...new Set([...(STATE.routeData||[]).map(x=>x.ym), ...(STATE.workerCsvData||[]).map(x=>x.ym), ...(STATE.datasets||[]).map(x=>x.ym)])].filter(Boolean).sort();
@@ -914,6 +935,7 @@
     const diag=ledger.diagnostics;
     latestAllocationAudit=ledger.source==='CANONICAL'?(diag?.allocationAudit||[]):[];
     latestAllocationMonth=ym;
+    latestSalesReconciliation=ledger.source==='CANONICAL'&&diag?.salesReconciliation?.available?(diag.salesReconciliation.details||[]):[];
 
     const companySel=document.getElementById('route-company-select');
     const typeSel=document.getElementById('route-type-select');
@@ -967,6 +989,7 @@
         }
       }
       if(reconciliation?.available && reconciliation.details?.length){
+        notices.push('<div class="msg msg-info"><button type="button" onclick="ROUTE_ANALYSIS_UI.exportSalesReconciliationCsv()">売上照合差異CSVを出力</button></div>');
         const amount=v=>v==null?'未取得':fmt(v)+'円';
         const labels={BOTH:'両帳票あり',WORKER_ONLY:'作業者別のみ',SHIPPER_ONLY:'荷主別のみ',NEITHER:'両帳票なし',UNKNOWN:'判定不能'};
         notices.push('<details class="msg msg-info"><summary>売上照合の差異明細を表示（'+fmt(reconciliation.details.length)+'件）</summary>'+
@@ -1022,5 +1045,5 @@
     setView(viewMode);
   }
 
-  window.ROUTE_ANALYSIS_UI={render,setup,importFiles,importHeadPaymentFiles,parseDeliveryPdf:parsePdf,joinedRows,setView,openDetail,openDiagnosticRoute,closeDetail,registerRouteWorker,hasPendingWorkerReturn,returnFromWorkerMaster,exportExcel,exportAllocationAuditCsv,printView,_internal:{buildAllocationAuditCsv}};
+  window.ROUTE_ANALYSIS_UI={render,setup,importFiles,importHeadPaymentFiles,parseDeliveryPdf:parsePdf,joinedRows,setView,openDetail,openDiagnosticRoute,closeDetail,registerRouteWorker,hasPendingWorkerReturn,returnFromWorkerMaster,exportExcel,exportAllocationAuditCsv,exportSalesReconciliationCsv,printView,_internal:{buildAllocationAuditCsv,buildSalesReconciliationCsv}};
 })();
