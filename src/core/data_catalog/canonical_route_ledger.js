@@ -232,7 +232,7 @@
     };
 
     // Read-only reconciliation summary; never use it to adjust route revenue.
-    const salesReconciliation={available:hasWorkerSales&&hasShipperArea,exact:0,variance:0,workerOnly:0,shipperOnly:0,neither:0,unknown:0,details:[]};
+    const salesReconciliation={available:hasWorkerSales&&hasShipperArea&&Array.isArray(e.RECONCILIATION_RESULT),exact:0,variance:0,workerOnly:0,shipperOnly:0,neither:0,unknown:0,details:[]};
     if(salesReconciliation.available){
       for(const item of arr(e.RECONCILIATION_RESULT)){
         if(item.metric!=='SALES_AMOUNT')continue;
