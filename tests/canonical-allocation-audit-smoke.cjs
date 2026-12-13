@@ -72,4 +72,16 @@ assert.ok(csv.includes('"荷主相違（重複候補外）"'));
 assert.ok(csv.includes('"原票ID一致"'));
 assert.ok(csv.includes('\r\n'));
 
+const salesCsv=uiWindow.ROUTE_ANALYSIS_UI._internal.buildSalesReconciliationCsv([
+  {slipNo:'TEST',slipId:'SYNTH',shipperCode:'0102',presence:'BOTH',status:'SOURCE_VARIANCE',workerAmount:100,shipperAmount:0,difference:-100},
+  {slipNo:'=TEST',presence:'WORKER_ONLY',workerAmount:0,shipperAmount:null,difference:null}
+]);
+assert.ok(salesCsv.startsWith('\uFEFF'));
+assert.ok(salesCsv.includes('"100","0","-100"'));
+assert.ok(salesCsv.includes('"0","",""'));
+assert.ok(salesCsv.includes("\"'=TEST\""));
+assert.equal(typeof uiWindow.ROUTE_ANALYSIS_UI.exportSalesReconciliationCsv,'function');
+uiWindow.ROUTE_ANALYSIS_UI.exportSalesReconciliationCsv();
+assert.equal(exported.length,0);
+
 console.log('Canonical allocation audit passed');
