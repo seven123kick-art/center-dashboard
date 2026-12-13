@@ -982,7 +982,10 @@
       const reconciliation=diag.salesReconciliation;
       if(reconciliation){
         if(!reconciliation.available){
-          notices.push('<div class="msg msg-info">売上帳票照合：両帳票の登録が必要です（未登録を0円と扱いません）</div>');
+          const missingSales=[];
+          if(!diag.sourceStatus.workerCsv)missingSales.push('作業者別CSV');
+          if(!diag.sourceStatus.productCsv)missingSales.push('荷主別CSV');
+          notices.push('<div class="msg msg-info">売上帳票照合：'+(missingSales.length?'未登録 '+esc(missingSales.join('・')):'照合結果未生成（帳票登録済み）')+'。照合件数は未確定です。</div>');
         }else{
           notices.push('<details class="msg msg-info" open><summary>月別売上帳票照合（原票単位・収支集計未変更）</summary>'+
             '金額一致 '+fmt(reconciliation.exact)+'件 / 金額不一致 '+fmt(reconciliation.variance)+'件 / 作業者別のみ '+fmt(reconciliation.workerOnly)+'件 / 荷主別のみ '+fmt(reconciliation.shipperOnly)+'件 / 両帳票なし '+fmt(reconciliation.neither)+'件 / 判定不能 '+fmt(reconciliation.unknown)+'件</details>');
