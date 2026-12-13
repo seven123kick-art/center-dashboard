@@ -957,6 +957,15 @@
       if(!diag.sourceStatus.productCsv) missing.push('荷主別CSV');
       if(!diag.sourceStatus.headPayment) missing.push('配達ヘッド傭車料（ROUTE_PAYMENT）');
       const notices=[];
+      const reconciliation=diag.salesReconciliation;
+      if(reconciliation){
+        if(!reconciliation.available){
+          notices.push('<div class="msg msg-info">売上帳票照合：両帳票の登録が必要です（未登録を0円と扱いません）</div>');
+        }else{
+          notices.push('<details class="msg msg-info" open><summary>月別売上帳票照合（原票単位・収支集計未変更）</summary>'+
+            '金額一致 '+fmt(reconciliation.exact)+'件 / 金額不一致 '+fmt(reconciliation.variance)+'件 / 作業者別のみ '+fmt(reconciliation.workerOnly)+'件 / 荷主別のみ '+fmt(reconciliation.shipperOnly)+'件 / 両帳票なし '+fmt(reconciliation.neither)+'件 / 判定不能 '+fmt(reconciliation.unknown)+'件</details>');
+        }
+      }
       const allocationAudits=diag.allocationAudit||[];
       const allocationAssigned=allocationAudits.reduce((sum,a)=>sum+(a.assignedCount||0),0);
       const allocationUnassigned=allocationAudits.reduce((sum,a)=>sum+(a.unassignedCount||0),0);
