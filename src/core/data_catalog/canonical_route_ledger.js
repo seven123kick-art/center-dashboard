@@ -232,7 +232,7 @@
     };
 
     // Read-only reconciliation summary; never use it to adjust route revenue.
-    const salesReconciliation={available:hasWorkerSales&&hasShipperArea,exact:0,variance:0,workerOnly:0,shipperOnly:0,neither:0,unknown:0};
+    const salesReconciliation={available:hasWorkerSales&&hasShipperArea,exact:0,variance:0,workerOnly:0,shipperOnly:0,neither:0,unknown:0,details:[]};
     if(salesReconciliation.available){
       for(const item of arr(e.RECONCILIATION_RESULT)){
         if(item.metric!=='SALES_AMOUNT')continue;
@@ -243,6 +243,18 @@
         else if(presence==='SHIPPER_ONLY')salesReconciliation.shipperOnly++;
         else if(presence==='NEITHER')salesReconciliation.neither++;
         else salesReconciliation.unknown++;
+        if(presence!=='BOTH'||item.status!=='EXACT'){
+          salesReconciliation.details.push({
+            slipNo:slipNoById.get(item.target_id)||'',
+            slipId:clean(item.target_id),
+            shipperCode:shipperCodesBySlipNo.get(item.target_id)||'',
+            presence:presence||'UNKNOWN',
+            status:clean(item.status),
+            workerAmount:finite(item.left_value)?Number(item.left_value):null,
+            shipperAmount:finite(item.right_value)?Number(item.right_value):null,
+            difference:finite(item.difference)?Number(item.difference):null
+          });
+        }
       }
     }
 
