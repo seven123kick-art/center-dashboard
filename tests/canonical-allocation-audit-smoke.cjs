@@ -113,4 +113,35 @@ assert.equal(missingResults.available,false);
 assert.equal(missingResults.details.length,0);
 assert.match(auditUi,/照合結果未生成（帳票登録済み）/);
 
+
+// PDF parser must preserve only explicitly labeled, known center assignment heads.
+const parsePage=uiWindow.ROUTE_ANALYSIS_UI._internal.parsePageRoutes;
+function syntheticPdf(workerLine,head){
+  const lines=[workerLine,'配達持出リスト 作業者TEL : 000-0000-0000','配達日 : 2026/06/06 ヘッド番号 : '+head,'10 SAMPLE 500000000001 OK'];
+  const items=lines.map((str,i)=>({str,transform:[1,0,0,1,10,800-i*20]}));
+  return parsePage(lines.join(' '),items)[0];
+}
+const parsedCenter=syntheticPdf('作業者 : 北さいたまセンター 2026/07/01 12:00:00 Page 1/1','3810000000');
+assert.equal(parsedCenter.worker,'北さいたまセンター');
+assert.equal(syntheticPdf('作業者 : 北埼玉センター','3810000000').worker,'北埼玉センター');
+assert.equal(syntheticPdf('作業者 : 他センター','3810000000').worker,'');
+assert.equal(syntheticPdf('作業者 北さいたまセンター','3810000000').worker,'');
+const parsedField=syntheticPdf('作業者 : SMOKE WORKER','3810000001');
+assert.equal(parsedField.worker,'SMOKE WORKER');
+assert.equal(parsedCenter.slips.length,1);
+assert.equal(parsedField.slips[0],parsedCenter.slips[0]);
+
+// Run the parsed page output through the actual Canonical builder + ledger.
+vm.runInNewContext(fs.readFileSync('src/core/data_catalog/canonical_builder.js','utf8'),{window:win,console});
+const parsedSnapshot=win.CANONICAL_BUILDER.buildSnapshotFromNormalizedSources({
+  routeData:[{ym:'202606',routes:[parsedCenter,parsedField]}]
+});
+parsedSnapshot.materialization={current_batches:{DELIVERY_LIST:true}};
+const parsedAudit=win.CANONICAL_ROUTE_LEDGER._internal.build(parsedSnapshot,'202606').diagnostics.allocationAudit;
+assert.equal(parsedAudit.length,1);
+assert.equal(parsedAudit[0].worker,'北さいたまセンター');
+assert.equal(parsedAudit[0].assignedCount,1);
+assert.equal(parsedAudit[0].slipAudit[0].otherHeadNumbers[0],'3810000001');
+console.log('Explicit PDF center worker label reaches Canonical allocation audit');
+
 console.log('Canonical allocation audit passed');
