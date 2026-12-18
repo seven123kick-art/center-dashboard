@@ -144,4 +144,66 @@ assert.equal(parsedAudit[0].assignedCount,1);
 assert.equal(parsedAudit[0].slipAudit[0].otherHeadNumbers[0],'3810000001');
 console.log('Explicit PDF center worker label reaches Canonical allocation audit');
 
+
+// Reconcile real normalized records. A blank/invalid row must make the
+// document amount unknown, even when remaining rows happen to match.
+const auditRecord=(slip_no,amount,source_record_id)=>({
+  slip_no,amount,source_record_id,year_month:'202606',delivery_date:'2026-06-06',
+  source_work_name:'SYNTHETIC',unit_price:100,quantity:1,source_shipper_code:'0102'
+});
+const blankSnapshot=win.CANONICAL_BUILDER.buildSnapshotFromNormalizedSources({
+  routeData:[{ym:'202606',routes:[{date:'2026-06-06',headNumber:'BLANK-TEST',worker:'SMOKE WORKER',slips:['NEITHER','PARTIAL-W']}]}],
+  workerSalesRecords:[
+    auditRecord('ZERO',0,'W1'),auditRecord('BOTH-BLANK',null,'W2'),
+    auditRecord('PARTIAL-W',50,'W3'),auditRecord('PARTIAL-W',null,'W4'),
+    auditRecord('PARTIAL-S',50,'W5'),auditRecord('WORKER-BLANK',' ','W6'),
+    auditRecord('WORKER-ZERO',0,'W7'),auditRecord('NEGATIVE',-100,'W8')
+  ],
+  shipperAreaRecords:[
+    auditRecord('ZERO',0,'S1'),auditRecord('BOTH-BLANK',0,'S2'),
+    auditRecord('PARTIAL-W',50,'S3'),auditRecord('PARTIAL-S',null,'S4'),
+    auditRecord('PARTIAL-S',50,'S5'),auditRecord('SHIPPER-BLANK','invalid','S6'),
+    auditRecord('SHIPPER-ZERO',0,'S7'),auditRecord('NEGATIVE',-150,'S8')
+  ]
+});
+blankSnapshot.materialization={current_batches:{DELIVERY_LIST:true,WORKER_SALES:true,SHIPPER_AREA:true}};
+const blankById=new Map(blankSnapshot.entities.BUSINESS_SLIP.map(x=>[x.slip_id,x.slip_no]));
+const bySlip=new Map(blankSnapshot.entities.RECONCILIATION_RESULT.map(x=>[blankById.get(x.target_id),x]));
+const expected={
+  'ZERO':['BOTH','EXACT',0,0,0],
+  'BOTH-BLANK':['BOTH','UNKNOWN_AMOUNT',null,0,null],
+  'PARTIAL-W':['BOTH','UNKNOWN_AMOUNT',null,50,null],
+  'PARTIAL-S':['BOTH','UNKNOWN_AMOUNT',50,null,null],
+  'WORKER-BLANK':['WORKER_ONLY','UNKNOWN_AMOUNT',null,null,null],
+  'SHIPPER-BLANK':['SHIPPER_ONLY','UNKNOWN_AMOUNT',null,null,null],
+  'WORKER-ZERO':['WORKER_ONLY','SINGLE_SOURCE',0,null,null],
+  'SHIPPER-ZERO':['SHIPPER_ONLY','SINGLE_SOURCE',null,0,null],
+  'NEGATIVE':['BOTH','SOURCE_VARIANCE',-100,-150,-50],
+  'NEITHER':['NEITHER','SINGLE_SOURCE',null,null,null]
+};
+for(const [no,expectedValues] of Object.entries(expected)){
+  const row=bySlip.get(no);
+  assert.ok(row,no);
+  assert.deepEqual([row.source_presence,row.status,row.left_value,row.right_value,row.difference],expectedValues,no);
+}
+const blankAudit=win.CANONICAL_ROUTE_LEDGER._internal.build(blankSnapshot,'202606').diagnostics.salesReconciliation;
+assert.deepEqual([blankAudit.exact,blankAudit.variance,blankAudit.workerOnly,blankAudit.shipperOnly,blankAudit.neither,blankAudit.unknown],[1,1,1,1,1,5]);
+assert.equal(blankAudit.details.filter(x=>x.status==='UNKNOWN_AMOUNT').length,5);
+assert.equal(blankAudit.details.find(x=>x.slipNo==='WORKER-BLANK').presence,'WORKER_ONLY');
+assert.equal(blankAudit.details.find(x=>x.slipNo==='PARTIAL-W').workerAmount,null);
+assert.equal(blankAudit.details.find(x=>x.slipNo==='PARTIAL-S').shipperAmount,null);
+const blankCsv=uiWindow.ROUTE_ANALYSIS_UI._internal.buildSalesReconciliationCsv(blankAudit.details);
+assert.ok(blankCsv.includes('"BOTH","UNKNOWN_AMOUNT","","50",""'));
+assert.ok(blankCsv.includes('"SHIPPER_ONLY","UNKNOWN_AMOUNT","","",""'));
+// Also reject contradictory pre-existing reconciliation records claiming an
+// exact match despite a missing amount.
+const contradictory=JSON.parse(JSON.stringify(blankSnapshot));
+const bad=contradictory.entities.RECONCILIATION_RESULT.find(x=>blankById.get(x.target_id)==='BOTH-BLANK');
+bad.status='EXACT';bad.difference=0;
+const guarded=win.CANONICAL_ROUTE_LEDGER._internal.build(contradictory,'202606').diagnostics.salesReconciliation;
+assert.equal(guarded.exact,1);
+assert.equal(guarded.unknown,5);
+assert.equal(guarded.details.find(x=>x.slipNo==='BOTH-BLANK').difference,null);
+console.log('PASS: source presence, true zero, negative amounts and unknown partial sums reconciled safely');
+
 console.log('Canonical allocation audit passed');
