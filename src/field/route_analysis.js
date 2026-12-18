@@ -623,8 +623,18 @@
     return isProfitConfirmed(r) && Number(r.sales) ? Number(r.margin) / Number(r.sales) * 100 : null;
   }
 
+  function salesCellValue(r){
+    // A known Canonical sales amount remains known even when subcontractor cost is missing.
+    // Preserve a genuine 0 or negative adjustment; never coerce an unknown amount to zero.
+    if(r?.salesStatus!==undefined){
+      return r.salesStatus==='KNOWN' && r.sales!=null && String(r.sales).trim()!=='' && Number.isFinite(Number(r.sales))
+        ? Number(r.sales) : '未連動';
+    }
+    return Number(r?.sales)>0 ? Number(r.sales) : (isProfitConfirmed(r)?(Number(r.sales)||0):'未連動');
+  }
   function salesText(r){
-    return Number(r?.sales) > 0 ? `${fmt(r.sales)}円` : (isProfitConfirmed(r) ? '0円' : '未連動');
+    const value=salesCellValue(r);
+    return typeof value==='number' ? `${fmt(value)}円` : value;
   }
 
   function marginText(r){
@@ -669,14 +679,12 @@
     });
   }
 
-  function filteredRowsFromCurrentControls(){
-    const ym=document.getElementById('route-ym-select')?.value || '';
-    const ledger=window.LEDGER?.buildMonth ? LEDGER.buildMonth(ym) : {routes:joinedRows(ym)};
-    const allRows=enrichRouteRows(ledger.routes || []);
-    const company=document.getElementById('route-company-select')?.value || '';
-    const type=document.getElementById('route-type-select')?.value || '';
-    const q=String(document.getElementById('route-search')?.value || '').trim().toLowerCase();
-    return allRows.filter(r=>(!company||r.companyName===company)&&(!type||r.operationType===type)&&(!q||`${r.worker} ${r.headNumber} ${r.companyName}`.toLowerCase().includes(q)));
+  // Excel and print must use the exact successfully rendered month/filter snapshot.
+  // Do not re-read the legacy ledger or export while asynchronous rendering is pending.
+  let renderedExportContext=null;
+  function readyExportContext(){
+    const ctx=exportContext();
+    return renderedExportContext && renderedExportContext.key===ctx.key ? renderedExportContext : null;
   }
 
   function setView(mode){
@@ -784,12 +792,13 @@
     const q=String(document.getElementById('route-search')?.value || '').trim();
     const period=ym && ym.length===6 ? `${ym.slice(0,4)}年${Number(ym.slice(4,6))}月` : ym;
     const filters=[company && `所属会社:${company}`, type && `運行区分:${type}`, q && `検索:${q}`].filter(Boolean).join(' / ');
-    return {ym,period,filters};
+    return {ym,period,filters,key:JSON.stringify([ym,company,type,q])};
   }
 
   function buildExportData(){
-    const ctx=exportContext();
-    const exportRows=filteredRowsFromCurrentControls();
+    const ctx=readyExportContext();
+    if(!ctx)return null;
+    const exportRows=currentRows;
     const rows=exportRows.map(r=>[
       r.date || '',
       r.headNumber || '',
@@ -797,7 +806,7 @@
       r.companyName || '未設定',
       r.operationType || '',
       Number(r.count)||0,
-      isProfitConfirmed(r) ? (Number(r.sales)||0) : '未連動',
+      salesCellValue(r),
       // D4-35: 未確定の傭車料（NO_RECORD/SOURCE_NOT_REGISTERED/UNKNOWN_AMOUNT）を
       // 0円として出力しない。ZERO_PAYMENTだけは資料に基づく確定値のため数値0を出す。
       // Legacy経路（paymentStatus未定義）は既存動作（Number(r.payment)||0）を維持する。
@@ -833,7 +842,7 @@
           label:'集計',
           // D4-35: 傭車支払は金額確定便だけの合計であることが分かるよう、
           // 見出し自体に明記する（未確定便が混在していても全便確定に見せない）。
-          columns:['対象便数','配送件数','売上','傭車支払（金額確定便のみ）','傭車料未確定便数','一次利益','利益率'],
+          columns:['対象便数','配送件数','連動確定売上（部分集計）','傭車支払（金額確定便のみ）','傭車料未確定便数','連動確定一次利益（部分集計）','利益率'],
           rows:[[exportRows.length,totalCount,confirmedRows.length?totalSales:'未連動',totalPay,unconfirmedPaymentCount,confirmedRows.length?totalMargin:'未確定',confirmedRows.length&&totalSales ? totalMargin/totalSales*100 : '']]
         }],
         columns:['配達日','便・ヘッドNo','作業者','所属会社','運行区分','件数','売上','傭車支払','傭車料状態','一次利益','利益率(%)','状態'],
@@ -842,17 +851,21 @@
     };
   }
 
-  function exportExcel(){
-    if(!window.EXPORT_SERVICE){ if(window.UI?.toast) window.UI.toast('出力機能を読み込めませんでした','error'); return; }
-    EXPORT_SERVICE.toExcel(buildExportData()).catch(e=>{
+  async function exportExcel(){
+    if(!window.EXPORT_SERVICE){ window.UI?.toast?.('出力機能を読み込めませんでした','error'); return; }
+    const data=buildExportData();
+    if(!data){ window.UI?.toast?.('表示の更新完了後にExcelを出力してください。','error'); return; }
+    try{ await EXPORT_SERVICE.toExcel(data); }
+    catch(e){
       console.error('[route_analysis export]',e);
-      if(window.UI?.toast) window.UI.toast('Excel出力に失敗しました','error');
-    });
+      window.UI?.toast?.('Excel出力に失敗しました','error');
+    }
   }
 
   function printView(){
     if(!window.EXPORT_SERVICE){ if(window.UI?.toast) window.UI.toast('出力機能を読み込めませんでした','error'); return; }
-    const ctx=exportContext();
+    const ctx=readyExportContext();
+    if(!ctx){ window.UI?.toast?.('表示の更新完了後に印刷してください。','error'); return; }
     EXPORT_SERVICE.toPrint({
       title:'便別採算',
       center:(typeof CENTER !== 'undefined' && CENTER?.name) || '',
@@ -911,7 +924,10 @@
   let renderToken=0;
   async function render(){
     const token=++renderToken;
+    renderedExportContext=null;
     latestSalesReconciliation=[];
+    latestAllocationAudit=[];
+    latestAllocationMonth='';
     setup();
     const sel=document.getElementById('route-ym-select');
     const legacyMonths=window.LEDGER?.availableMonths ? LEDGER.availableMonths() : [...new Set([...(STATE.routeData||[]).map(x=>x.ym), ...(STATE.workerCsvData||[]).map(x=>x.ym), ...(STATE.datasets||[]).map(x=>x.ym)])].filter(Boolean).sort();
@@ -930,7 +946,7 @@
       const diagnostic=document.getElementById('route-diagnostic');
       if(diagnostic) diagnostic.innerHTML='<div class="msg msg-info">確認済みデータを読み込んでいます…</div>';
       ledger=await CANONICAL_ROUTE_LEDGER.buildMonth(ym);
-      if(token!==renderToken)return;
+      if(token!==renderToken || (sel?.value||'')!==ym)return;
     }else{
       ledger=window.LEDGER?.buildMonth ? LEDGER.buildMonth(ym) : {routes:joinedRows(ym),diagnostics:null,source:'LEGACY_FALLBACK'};
     }
@@ -999,7 +1015,7 @@
         const amount=v=>v==null?'未取得':fmt(v)+'円';
         const labels={BOTH:'両帳票あり',WORKER_ONLY:'作業者別のみ',SHIPPER_ONLY:'荷主別のみ',NEITHER:'両帳票なし',UNKNOWN:'判定不能'};
         notices.push('<details class="msg msg-info"><summary>売上照合の差異明細を表示（'+fmt(reconciliation.details.length)+'件）</summary>'+
-          reconciliation.details.map(x=>esc(x.slipNo||'原票番号不明')+' / 荷主 '+esc(x.shipperCode||'未取得')+' / '+esc(labels[x.presence]||'判定不能')+' / 作業者別 '+amount(x.workerAmount)+' / 荷主別 '+amount(x.shipperAmount)+' / 差額（荷主別－作業者別） '+amount(x.difference)).join('<hr>')+'</details>');
+          reconciliation.details.map(x=>esc(x.slipNo||'原票番号不明')+' / 荷主 '+esc(x.shipperCode||'未取得')+' / '+esc(labels[x.presence]||'判定不能')+(x.status==='UNKNOWN_AMOUNT'?' / 金額未確定（空欄・無効値）':'')+' / 作業者別 '+amount(x.workerAmount)+' / 荷主別 '+amount(x.shipperAmount)+' / 差額（荷主別－作業者別） '+amount(x.difference)).join('<hr>')+'</details>');
       }
       const allocationAudits=diag.allocationAudit||[];
       const allocationAssigned=allocationAudits.reduce((sum,a)=>sum+(a.assignedCount||0),0);
@@ -1049,6 +1065,7 @@
     const cards=document.getElementById('route-card-grid');
     if(cards) cards.innerHTML=rows.length?rows.map(r=>{const rate=marginRate(r);return `<article class="route-profit-card" onclick="ROUTE_ANALYSIS_UI.openDetail(decodeURIComponent('${encodeURIComponent(String(r.routeId||'')).replace(/'/g,'%27')}'))"><div class="route-card-top"><div><div class="route-card-date">${esc(r.date)}</div><div class="route-card-title">${esc(r.headNumber)}</div><div class="route-card-worker">${esc(r.companyName||'未設定')} / ${esc(r.worker||'未取得')}</div></div><div><div class="route-card-profit-label">一次利益</div><div class="route-card-profit ${isProfitConfirmed(r)?(r.margin>=0?'profit-positive':'profit-negative'):''}">${marginText(r)}</div><div style="text-align:right;margin-top:5px"><span class="route-status ${statusClass(r.linkLevel)}">${esc(r.linkLevel||'未照合')}</span></div></div></div><div class="route-card-metrics"><div>売上<strong>${salesText(r)}</strong></div><div>傭車支払<strong>${paymentText(r)}</strong></div><div>利益率<strong>${isProfitConfirmed(r)&&rate!==null?rate.toFixed(1)+'%':'—'}</strong></div></div></article>`}).join(''):`<div style="grid-column:1/-1;padding:38px;text-align:center;color:var(--text3)">条件に一致する便がありません。</div>`;
     setView(viewMode);
+    renderedExportContext=exportContext();
   }
 
   window.ROUTE_ANALYSIS_UI={render,setup,importFiles,importHeadPaymentFiles,parseDeliveryPdf:parsePdf,joinedRows,setView,openDetail,openDiagnosticRoute,closeDetail,registerRouteWorker,hasPendingWorkerReturn,returnFromWorkerMaster,exportExcel,exportAllocationAuditCsv,exportSalesReconciliationCsv,printView,_internal:{buildAllocationAuditCsv,buildSalesReconciliationCsv,parsePageRoutes}};
