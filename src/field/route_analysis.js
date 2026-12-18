@@ -111,10 +111,13 @@
       .replace(/\s*20\d{2}[\/\-]\d{1,2}[\/\-]\d{1,2}\s+\d{1,2}:\d{2}(:\d{2})?.*$/,'')
       .replace(/\s*Page\s*\d+\s*\/\s*\d+.*$/i,'')
       .trim();
-    // 「○○センター」のみ（実際の作業者氏名を伴わない）は、ページヘッダーの
-    // センター名表記がそのまま作業者欄として誤抽出されたケースと判断し、
-    // 未確定（空）として扱う。実データを推測で確定しない。
-    if (/センター$/.test(worker) && worker.replace(/センター$/,'').length <= 6 && !/[　\s]/.test(worker.replace(/センター$/,''))) worker='';
+    // 北埼玉の配達持出リストには、割当前のセンターヘッドが「作業者」欄に
+    // 明記される場合がある。視覚行でラベル・コロン・既知の名称が揃った
+    // 場合だけSOURCE表記をそのまま保持し、割当監査に渡す。
+    // それ以外のセンター名は従来どおりヘッダーノイズとして未確定にする。
+    const explicitCenterWorker = /^(?:北さいたまセンター|北埼玉センター)$/.test(worker) &&
+      /(?:^|\s)作業者\s*[:：]\s*(?:北さいたまセンター|北埼玉センター)(?=\s|$)/.test(workerLine);
+    if (!explicitCenterWorker && /センター$/.test(worker) && worker.replace(/センター$/,'').length <= 6 && !/[　\s]/.test(worker.replace(/センター$/,''))) worker='';
 
     const slips=[...new Set((spaced.match(/(?:^|\D)([59]\d{11})(?=\D|$)/g)||[])
       .map(v=>(v.match(/[59]\d{11}/)||[])[0]).filter(Boolean))];
@@ -339,87 +342,232 @@
     }catch(_){ return true; } // 読めない場合は既存の解析処理側の判定に委ねる（過検知を避ける）
   }
 
+  // DELIVERY_LIST is imported per delivery day but CURRENT is monthly.
+  // Keep existing date/head/slip evidence; a repeated PDF is not a new delivery.
+  // Do not infer deletion from an omitted slip or promote legacy rows into SOURCE.
+  const deliveryRouteKey=r=>JSON.stringify([String(r?.delivery_date||r?.date||'').trim(),String(r?.head_no||r?.headNumber||'').trim()]);
+  const deliveryRecordKey=r=>JSON.stringify([deliveryRouteKey(r),String(r?.slip_no??'').trim()]);
+  function mergeDeliveryCurrentRecords(prior,incoming,ym){
+    const recordsByKey=new Map();
+    const checkRows=rows=>{
+      for(const row of rows){
+        if(!row||row.document_type!=='DELIVERY_LIST'||String(row.delivery_date||'').replace(/\D/g,'').slice(0,6)!==ym||!String(row.head_no||'').trim()||!row.source_record_id)
+          throw new Error('正規化配達持出データの年月・ヘッド・原票キーに不備があります。CURRENTは変更していません。');
+        const key=deliveryRecordKey(row), old=recordsByKey.get(key);
+        if(!old){recordsByKey.set(key,row);continue;}
+        // Keep an existing source row unless the new observation supplies a
+        // previously missing label or explicitly re-observes a deleted record.
+        if((old.is_deleted&&!row.is_deleted)||(!old.source_worker1_label&&row.source_worker1_label&&!row.is_deleted)){
+          recordsByKey.set(key,row);
+        }
+      }
+    };
+    const labelsByRoute=new Map();
+    for(const row of [...prior,...incoming]){
+      if(row?.is_deleted||!String(row?.source_worker1_label||'').trim())continue;
+      const route=deliveryRouteKey(row), label=norm(row.source_worker1_label);
+      const comparable=(label==='北さいたまセンター'||label==='北埼玉センター')?'北埼玉センター':label;
+      const old=labelsByRoute.get(route);
+      if(old&&old!==comparable)throw new Error('同日・同ヘッドの作業者表記が既存資料と異なります。元資料を確認してください。CURRENTは変更していません。');
+      labelsByRoute.set(route,comparable);
+    }
+    checkRows(prior);
+    const beforeKeys=new Set(recordsByKey.keys());
+    const beforeRows=new Map(recordsByKey);
+    checkRows(incoming);
+    const records=[...recordsByKey.values()];
+    const added=records.filter(x=>!beforeKeys.has(deliveryRecordKey(x))).length;
+    const updated=records.filter(x=>beforeKeys.has(deliveryRecordKey(x))&&beforeRows.get(deliveryRecordKey(x))!==x).length;
+    return {records,added,updated,unchanged:added===0&&updated===0&&records.length===prior.length};
+  }
+
+  function countLegacyOnlyRoutes(legacyRoutes,records){
+    const active=records.filter(r=>!r.is_deleted);
+    const routeKeys=new Set(active.map(deliveryRouteKey));
+    const slipKeys=new Set(active.map(deliveryRecordKey));
+    return (legacyRoutes||[]).filter(r=>{
+      if(!r?.headNumber||!r?.date)return false;
+      const key=deliveryRouteKey(r);
+      if(!routeKeys.has(key))return true;
+      return (r.slips||[]).some(s=>!slipKeys.has(deliveryRecordKey({date:r.date,headNumber:r.headNumber,slip_no:s})));
+    }).length;
+  }
+
+  let deliveryImportInProgress=false;
   async function importFiles(files,expectedYm=''){
     const all=[...files];
     const arr=all.filter(f=>/\.pdf$/i.test(f.name));
     const msg=document.getElementById('route-import-msg');
-    if (!arr.length) {
-      if (all.length && msg) msg.innerHTML='<span style="color:#991b1b;font-weight:700">この欄はPDF専用です。選択されたファイルはPDF形式ではありません。</span>';
-      return;
+    if(!arr.length||arr.length!==all.length){
+      const error='この欄はPDF専用です。選択されたファイルを確認してください。登録は行っていません。';
+      if(msg) msg.innerHTML='<span style="color:#991b1b;font-weight:700">'+esc(error)+'</span>';
+      return {ok:false,error};
     }
+    if(deliveryImportInProgress){
+      const error='配達持出PDFを取込中です。完了後に再実行してください。';
+      window.UI?.toast?.(error,'warn');
+      return {ok:false,error};
+    }
+    deliveryImportInProgress=true;
     try{
       if(msg) msg.innerHTML='<span style="color:#334155;font-weight:700">PDFを解析中です…</span>';
+      const repo=window.Repository?.NormalizedSource;
+      if(!repo?.loadCurrent||!repo?.saveBatch||!window.SOURCE_NORMALIZER?.normalizeDeliveryListRoutes)
+        throw new Error('正規化SOURCEの取込機能が未読込です。登録は行っていません。');
       const nonPdf=[];
-      for (const f of arr){ if(!(await isPdfMagicBytes(f))) nonPdf.push(f.name); }
-      if (nonPdf.length){
-        if(msg) msg.innerHTML=`<span style="color:#991b1b;font-weight:700">PDF形式ではないファイルが含まれています：${esc(nonPdf.join('、'))}。登録は行っていません。</span>`;
-        return;
-      }
+      for(const f of arr)if(!(await isPdfMagicBytes(f)))nonPdf.push(f.name);
+      if(nonPdf.length)throw new Error('PDF形式ではないファイルが含まれています：'+nonPdf.join('、')+'。登録は行っていません。');
       const byYm=new Map();
       const normalizedDeliveryByYm=new Map();
-      let parsedRouteCount = 0;
-      const allDiagnostics=[];
+      let headerOnlyRoutes=0;
       for(const f of arr){
         const routes=await parsePdf(f);
-        parsedRouteCount += routes.length;
-        if(window.SOURCE_NORMALIZER?.normalizeDeliveryListRoutes){
-          const normalized=SOURCE_NORMALIZER.normalizeDeliveryListRoutes(routes,{file_name:f.name,center_id:window.CENTER?.id||null});
-          for(const rec of normalized){ const nym=String(rec.year_month||''); if(!/^\d{6}$/.test(nym)) continue; if(!normalizedDeliveryByYm.has(nym)) normalizedDeliveryByYm.set(nym,[]); normalizedDeliveryByYm.get(nym).push(rec); }
+        // Header-only results can mean text extraction failed. Do not save a
+        // selected file if none of its routes has detail evidence.
+        if(!routes.length||!routes.some(r=>(r.slips||[]).length>0)){
+          const d=(routes._diagnostics||[]).slice(-6).map(x=>(x.engine||'?')+' P'+x.page+':日付='+(x.date||'×')+' / ヘッド='+(x.head||'×')+' / Text='+x.items+' / '+(x.source||''));
+          throw new Error(f.name+'：配達便・原票明細を確認できませんでした。登録は行っていません。診断: '+(d.join('、')||'PDF文字情報なし'));
         }
-        allDiagnostics.push({file:f.name,pages:routes._diagnostics||[]});
+        headerOnlyRoutes+=routes.filter(r=>!(r.slips||[]).length).length;
+        const normalized=SOURCE_NORMALIZER.normalizeDeliveryListRoutes(routes,{file_name:f.name,center_id:window.CENTER?.id||null});
+        if(!normalized.length)throw new Error(f.name+'：正規化SOURCEを生成できませんでした。登録は行っていません。');
+        for(const rec of normalized){
+          const nym=String(rec.year_month||'');
+          if(!/^\d{6}$/.test(nym))throw new Error(f.name+'：配達年月を確定できませんでした。');
+          if(!normalizedDeliveryByYm.has(nym))normalizedDeliveryByYm.set(nym,[]);
+          normalizedDeliveryByYm.get(nym).push(rec);
+        }
         for(const r of routes){
           const ym=ymOfDate(r.date);
-          if(!ym) continue;
-          if(!byYm.has(ym)) byYm.set(ym,[]);
+          if(!ym)continue;
+          if(!byYm.has(ym))byYm.set(ym,[]);
           byYm.get(ym).push(r);
         }
       }
       const detectedYms=[...new Set([...byYm.keys(),...normalizedDeliveryByYm.keys()])].sort();
-      if(expectedYm && (detectedYms.length!==1 || detectedYms[0]!==expectedYm)){
-        const actual=detectedYms.length?detectedYms.map(x=>`${x.slice(0,4)}年${Number(x.slice(4))}月`).join('、'):'判定不能';
-        throw new Error(`PDF内部の配達日は ${actual} です。画面の対象年月 ${expectedYm.slice(0,4)}年${Number(expectedYm.slice(4))}月 と一致しないため保存を中止しました。`);
+      if(expectedYm&&(detectedYms.length!==1||detectedYms[0]!==expectedYm)){
+        const actual=detectedYms.length?detectedYms.map(x=>x.slice(0,4)+'年'+Number(x.slice(4))+'月').join('、'):'判定不能';
+        throw new Error('PDF内部の配達日は '+actual+' です。画面の対象年月 '+expectedYm.slice(0,4)+'年'+Number(expectedYm.slice(4))+'月 と一致しないため保存を中止しました。');
       }
-      STATE.routeData = Array.isArray(STATE.routeData) ? STATE.routeData : [];
-      for(const [ym,routes] of byYm){
-        const merged=new Map();
-        const old=(STATE.routeData.find(x=>x.ym===ym)?.routes || []);
-        [...old,...routes].forEach(r=>{
-          const key=`${r.date}|${r.headNumber}`;
-          const prev=merged.get(key)||{...r,slips:[]};
-          prev.worker=r.worker||prev.worker;
-          prev.slips=[...new Set([...(prev.slips||[]),...(r.slips||[])])];
-          merged.set(key,prev);
-        });
-        STATE.routeData=STATE.routeData.filter(x=>x.ym!==ym);
-        STATE.routeData.push({ym,routes:[...merged.values()],importedAt:new Date().toISOString(),source:'delivery_list_pdf'});
+
+      // Read and validate every affected CURRENT before any writes. If the
+      // existing batch cannot be read, never create a replacement from the new PDF.
+      const legacyData=Array.isArray(STATE.routeData)?STATE.routeData:[];
+      const plans=[];
+      for(const [ym,incoming] of normalizedDeliveryByYm){
+        const current=await repo.loadCurrent('DELIVERY_LIST',ym,{preferCache:false});
+        if(!current?.ok||!Array.isArray(current.records))
+          throw new Error(ym+'：登録済みCURRENTを確認できません。既存データを保護するため取込を中止しました。');
+        const priorId=current.batch?.batch_id||null;
+        if(current.manifest?.current_batch_id && current.manifest.current_batch_id!==priorId)
+          throw new Error(ym+'：CURRENTの参照が一致しません。保存を中止しました。');
+        const merged=mergeDeliveryCurrentRecords(current.records,incoming,ym);
+        const legacy=legacyData.find(x=>x.ym===ym);
+        const legacyOnly=countLegacyOnlyRoutes(legacy?.routes,merged.records);
+        // Initial migration must not hide previously visible legacy routes.
+        // Require their original PDFs; never invent normalized evidence from STATE.
+        if(!priorId&&legacyOnly)
+          throw new Error(ym+'：旧データの未収録便が '+legacyOnly+' 便あります。初回CURRENT登録には該当月の元PDF一式が必要です。登録は行っていません。');
+        plans.push({ym,priorId,legacyOnly,...merged,routes:byYm.get(ym)||[]});
       }
-      STATE.routeData.sort((a,b)=>a.ym.localeCompare(b.ym));
-      Repository.Storage.save();
-      if(window.CLOUD?.pushAll) SYNC_COORDINATOR.syncPush({onlyChanged:true}).then(r=>{ if(!r?.ok) throw new Error(r?.error||'クラウド同期に失敗しました'); }).catch(e=>{ console.warn('[D4-16] delivery list cloud sync failed',e); window.UI?.toast?.('配達持出データはローカル保存済みですが、クラウド同期に失敗しました','warn'); });
-      let normalizedDeliverySaved=0, normalizedDeliveryFailed=0;
-      if(window.Repository?.NormalizedSource?.saveBatch){
-        for(const [ym,records] of normalizedDeliveryByYm){
+
+      const successful=[];
+      const failures=[];
+      let unchangedMonths=0;
+      if(msg)msg.innerHTML='<span style="color:#334155;font-weight:700">既存CURRENTを保護しながら登録中です…</span>';
+      for(const plan of plans){
+        const {ym,priorId,records,unchanged}=plan;
+        try{
+          if(priorId&&unchanged){
+            // No new logical records. Verify that the observed revision is
+            // still current before accepting an idempotent re-import.
+            const verified=await repo.loadCurrent('DELIVERY_LIST',ym,{preferCache:false});
+            if(!verified?.ok||verified.batch?.batch_id!==priorId)throw new Error('CURRENTが変更されました。再取込してください。');
+            unchangedMonths++;
+            try{
+              await window.DATA_PIPELINE_STATUS?.setStage?.(ym,'DELIVERY_LIST','SOURCE','OK',{message:'PDF matches verified CURRENT'});
+              await window.DATA_PIPELINE_STATUS?.markNormalizedResult?.(ym,'DELIVERY_LIST',{ok:true,batch_id:priorId,record_count:verified.records.length});
+            }catch(_e){}
+          }else{
+            const suffix=(globalThis.crypto&&typeof globalThis.crypto.randomUUID==='function')?globalThis.crypto.randomUUID().replace(/-/g,''):Date.now()+'_'+Math.random().toString(36).slice(2,10);
+            const nr=await repo.saveBatch({document_type:'DELIVERY_LIST',period:ym,batch_id:'DELIVERY_LIST_'+ym+'_'+suffix,expected_current_batch_id:priorId,supersedes_batch_id:priorId,source_file_id:null,records,meta:{imported_at:new Date().toISOString()}});
+            if(!nr?.ok)throw new Error(nr?.error||'CURRENT保存を確認できませんでした。');
+            if(nr.period_index_ok===false)plan.indexWarning=true;
+          }
+          // Ensure the confirmed revision can be selected in the month list.
+          // A failed index write does not undo CURRENT; repair only this verified month.
           try{
-            const suffix=(globalThis.crypto&&typeof globalThis.crypto.randomUUID==='function')?globalThis.crypto.randomUUID().replace(/-/g,''):`${Date.now()}_${Math.random().toString(36).slice(2,10)}`;
-            const nr=await Repository.NormalizedSource.saveBatch({document_type:'DELIVERY_LIST',period:ym,batch_id:`DELIVERY_LIST_${ym}_${suffix}`,source_file_id:null,records,meta:{imported_at:new Date().toISOString()}});
-            if(nr?.ok) normalizedDeliverySaved++; else normalizedDeliveryFailed++;
-          }catch(e){ normalizedDeliveryFailed++; console.warn('[D3-8] DELIVERY_LIST normalized save failed',ym,e); }
+            const listed=await repo.listPeriods?.('DELIVERY_LIST');
+            if(!listed?.ok||!listed.periods?.includes(ym)){
+              const repaired=await repo.bootstrapPeriods?.('DELIVERY_LIST',[ym]);
+              plan.indexWarning=!repaired?.ok||!repaired.periods?.includes(ym);
+            }else plan.indexWarning=false;
+          }catch(_e){plan.indexWarning=true;}
+          successful.push(plan);
+        }catch(e){
+          failures.push({ym,error:e?.message||String(e)});
+          console.warn('[DELIVERY_LIST] CURRENT save not confirmed',ym,e);
         }
-      } else normalizedDeliveryFailed=normalizedDeliveryByYm.size;
-      if (!parsedRouteCount) {
-        const d=allDiagnostics.flatMap(x=>x.pages).slice(-6).map(x=>`${x.engine||'?'} P${x.page}:日付=${x.date||'×'} / ヘッド=${x.head||'×'} / Text=${x.items} / Op文字=${x.fallbackChars||0} / ${x.source||''}`).join('、');
-        if(msg) msg.innerHTML=`<span style="color:#991b1b;font-weight:700">PDFは読み込みましたが便を確定できませんでした。</span><br><span style="font-size:12px;color:#64748b">診断: ${esc(d||'PDF文字情報なし')}</span>`;
-        return;
       }
-      if(msg) msg.innerHTML=`<span style="color:#065f46;font-weight:700">${arr.length}ファイルから${parsedRouteCount}便を取り込みました。${normalizedDeliveryFailed?` <span style=\"color:#92400e\">/ 正規化SOURCE保存未確認 ${normalizedDeliveryFailed}ヶ月</span>`:` / 正規化SOURCE保存済 ${normalizedDeliverySaved}ヶ月`}</span>`;
-      render();
-      return {ok:normalizedDeliveryFailed===0,count:parsedRouteCount,savedMonths:normalizedDeliverySaved,failedMonths:normalizedDeliveryFailed};
+
+      // Update compatibility STATE only for months whose CURRENT was saved or
+      // verified unchanged; preserve all unrelated fields (e.g. headPayments).
+      let legacySaveOk=true;
+      if(successful.length){
+        const nextState=legacyData.slice();
+        let legacyChanged=false;
+        for(const plan of successful){
+          const idx=nextState.findIndex(x=>x.ym===plan.ym);
+          const previous=idx>=0?nextState[idx]:{};
+          const merged=new Map();
+          [...(previous.routes||[]),...plan.routes].forEach(r=>{
+            const key=deliveryRouteKey(r);
+            const prev=merged.get(key)||{...r,slips:[]};
+            prev.worker=r.worker||prev.worker;
+            prev.slips=[...new Set([...(prev.slips||[]),...(r.slips||[])])];
+            merged.set(key,prev);
+          });
+          const mergedRoutes=[...merged.values()];
+          if(idx<0||JSON.stringify(previous.routes||[])!==JSON.stringify(mergedRoutes)){
+            const next={...previous,ym:plan.ym,routes:mergedRoutes,importedAt:new Date().toISOString(),source:'delivery_list_pdf'};
+            if(idx>=0)nextState[idx]=next;else nextState.push(next);
+            legacyChanged=true;
+          }
+          window.LEDGER?.invalidate?.(plan.ym);
+          window.CANONICAL_ROUTE_LEDGER?.invalidate?.(plan.ym);
+        }
+        if(legacyChanged){
+          STATE.routeData=nextState.sort((a,b)=>a.ym.localeCompare(b.ym));
+          try{const saved=await Repository.Storage.save();if(saved===false)throw new Error('旧データ保存未確認');}
+          catch(e){legacySaveOk=false;console.warn('[DELIVERY_LIST] compatibility STATE save failed',e);}
+        }
+        if(legacyChanged&&legacySaveOk&&window.CLOUD?.pushAll)SYNC_COORDINATOR.syncPush({onlyChanged:true}).then(r=>{if(!r?.ok)throw new Error(r?.error||'クラウド同期に失敗しました');}).catch(e=>{console.warn('[DELIVERY_LIST] compatibility STATE cloud sync failed',e);window.UI?.toast?.('CURRENT登録済みですが、旧データの同期を確認できませんでした。','warn');});
+      }
+      const count=new Set([...byYm.values()].flat().map(deliveryRouteKey)).size;
+      const addedRecords=successful.reduce((sum,p)=>sum+p.added,0);
+      const updatedRecords=successful.reduce((sum,p)=>sum+p.updated,0);
+      const warningMonths=successful.filter(p=>p.indexWarning||p.legacyOnly).map(p=>p.ym+(p.indexWarning?' 月一覧未確認':'')+(p.legacyOnly?' 旧データのみ '+p.legacyOnly+'便':''));
+      const warnings=[...warningMonths,...(headerOnlyRoutes?['原票明細のないヘッド '+headerOnlyRoutes+'便（要確認）']:[]),...(!legacySaveOk?['旧データ互換保存未確認']:[])];
+      const error=failures.map(x=>x.ym+'：'+x.error).join('、');
+      const note=arr.length+'ファイル・取込対象 '+count+'便 / CURRENT確認済 '+successful.length+'ヶ月（追加 '+addedRecords+'原票行・更新 '+updatedRecords+'行・変更なし '+unchangedMonths+'ヶ月）';
+      if(msg)msg.innerHTML='<span style="color:'+(failures.length?'#991b1b':'#065f46')+';font-weight:700">'+esc(note+(error?' / 未確認 '+error:''))+'</span>'+(warnings.length?'<br><span style="color:#92400e">'+esc(warnings.join('、'))+'</span>':'');
+      // Await the actual render so caller can reliably inspect CURRENT-derived UI.
+      if(successful.length){
+        if(successful.length===1){
+          STATE.selYM=successful[0].ym;
+          const sel=document.getElementById('route-ym-select');
+          if(sel)sel.value=successful[0].ym;
+        }
+        try{await render();}
+        catch(e){console.warn('[DELIVERY_LIST] CURRENT confirmed but render failed',e);warnings.push('配送分析の表示更新未確認');if(msg)msg.innerHTML+='<br><span style="color:#92400e">配送分析の表示更新未確認</span>';}
+      }
+      return {ok:failures.length===0&&successful.length>0,count,savedMonths:successful.length,failedMonths:failures.length,addedRecords,updatedRecords,unchangedMonths,legacySaveOk,warnings,error:error||undefined};
     }catch(e){
       console.error(e);
-      if(msg) msg.innerHTML=`<span style="color:#991b1b;font-weight:700">取込エラー：${esc(e.message)}</span>`;
-      if(expectedYm) throw e;
+      if(msg)msg.innerHTML='<span style="color:#991b1b;font-weight:700">取込エラー：'+esc(e.message)+'</span>';
+      if(expectedYm)throw e;
       return {ok:false,error:e?.message||String(e)};
-    }
+    }finally{deliveryImportInProgress=false;}
   }
 
   function normalizeHeadPaymentDate(v){
@@ -570,12 +718,14 @@
 
   let viewMode = 'table';
   let currentRows = [];
+  let currentAllRows = [];
 
   function statusClass(status){
     return status === '完全連動' ? 'ok' : 'warn';
   }
 
   function isProfitConfirmed(r){
+    if(r?.paymentStatus !== undefined && !['KNOWN','ZERO_PAYMENT'].includes(r.paymentStatus)) return false;
     return r?.profitabilityConfirmed === true || r?.linkLevel === '完全連動';
   }
 
@@ -618,8 +768,18 @@
     return isProfitConfirmed(r) && Number(r.sales) ? Number(r.margin) / Number(r.sales) * 100 : null;
   }
 
+  function salesCellValue(r){
+    // A known Canonical sales amount remains known even when subcontractor cost is missing.
+    // Preserve a genuine 0 or negative adjustment; never coerce an unknown amount to zero.
+    if(r?.salesStatus!==undefined){
+      return r.salesStatus==='KNOWN' && r.sales!=null && String(r.sales).trim()!=='' && Number.isFinite(Number(r.sales))
+        ? Number(r.sales) : '未連動';
+    }
+    return Number(r?.sales)>0 ? Number(r.sales) : (isProfitConfirmed(r)?(Number(r.sales)||0):'未連動');
+  }
   function salesText(r){
-    return Number(r?.sales) > 0 ? `${fmt(r.sales)}円` : (isProfitConfirmed(r) ? '0円' : '未連動');
+    const value=salesCellValue(r);
+    return typeof value==='number' ? `${fmt(value)}円` : value;
   }
 
   function marginText(r){
@@ -636,16 +796,23 @@
   function resolveWorkerMaster(workerName, date=''){
     const name=String(workerName||'');
     if(!name) return null;
+    const day=String(date||'').replace(/\D/g,'').slice(0,8);
+    const validOnDate=r=>{
+      if(!r) return false;
+      if(!day) return true;
+      const from=String(r.validFrom||'').replace(/\D/g,'').slice(0,8);
+      const to=String(r.validTo||'').replace(/\D/g,'').slice(0,8);
+      return (!from||from<=day)&&(!to||day<=to);
+    };
     const direct=window.WORKERS?.find ? WORKERS.find(name,date) : null;
-    if(direct) return direct;
+    if(direct&&validOnDate(direct)) return direct;
     const key=norm(name);
     if(!key || !window.WORKERS?.all) return null;
-    return WORKERS.all().find(r=>norm(r?.workerName)===key) || null;
+    return WORKERS.all().find(r=>norm(r?.workerName)===key&&validOnDate(r)) || null;
   }
 
   function enrichRouteRows(rows){
     return (Array.isArray(rows)?rows:[]).map(r=>{
-      if(r?.companyName && r?.operationType) return r;
       const master=resolveWorkerMaster(r?.worker,r?.date);
       if(!master) return r;
       return {
@@ -657,14 +824,12 @@
     });
   }
 
-  function filteredRowsFromCurrentControls(){
-    const ym=document.getElementById('route-ym-select')?.value || '';
-    const ledger=window.LEDGER?.buildMonth ? LEDGER.buildMonth(ym) : {routes:joinedRows(ym)};
-    const allRows=enrichRouteRows(ledger.routes || []);
-    const company=document.getElementById('route-company-select')?.value || '';
-    const type=document.getElementById('route-type-select')?.value || '';
-    const q=String(document.getElementById('route-search')?.value || '').trim().toLowerCase();
-    return allRows.filter(r=>(!company||r.companyName===company)&&(!type||r.operationType===type)&&(!q||`${r.worker} ${r.headNumber} ${r.companyName}`.toLowerCase().includes(q)));
+  // Excel and print must use the exact successfully rendered month/filter snapshot.
+  // Do not re-read the legacy ledger or export while asynchronous rendering is pending.
+  let renderedExportContext=null;
+  function readyExportContext(){
+    const ctx=exportContext();
+    return renderedExportContext && renderedExportContext.key===ctx.key ? renderedExportContext : null;
   }
 
   function setView(mode){
@@ -675,6 +840,18 @@
     const cards=document.getElementById('route-card-grid');
     if(table) table.style.display=viewMode==='table'?'block':'none';
     if(cards) cards.style.display=viewMode==='card'?'grid':'none';
+  }
+
+  function openDiagnosticRoute(date, headNumber){
+    const matches=currentAllRows.filter(r=>String(r.date||'')===String(date||'')&&String(r.headNumber||'')===String(headNumber||''));
+    if(matches.length===1){openDetail(matches[0].routeId);return;}
+    window.UI?.toast?.(matches.length?'同じ日付・ヘッドの便が複数あります。一覧から対象便を選択してください。':'該当便が現在の一覧にありません。絞り込み条件を解除して確認してください。','error');
+  }
+
+  function diagnosticRouteButton(x, suffix){
+    const date=encodeURIComponent(String(x.date||'')).replace(/'/g,'%27');
+    const head=encodeURIComponent(String(x.headNumber||'')).replace(/'/g,'%27');
+    return `<button type="button" class="btn btn-ghost" style="display:block;text-align:left;white-space:normal;margin:3px 0;padding:5px 8px;height:auto" onclick="ROUTE_ANALYSIS_UI.openDiagnosticRoute(decodeURIComponent('${date}'),decodeURIComponent('${head}'))">${esc(x.date)} / ヘッド ${esc(x.headNumber)} / ${esc(x.status)}${suffix||''}　<span style="text-decoration:underline">便詳細を見る</span></button>`;
   }
 
   function openDetail(routeId){
@@ -694,8 +871,21 @@
             <div class="route-detail-kpi"><span>配送件数</span><strong>${fmt(r.count)}件</strong></div>
             <div class="route-detail-kpi"><span>売上</span><strong>${salesText(r)}</strong></div>
             <div class="route-detail-kpi"><span>傭車支払</span><strong>${paymentText(r)}</strong></div>
-            <div class="route-detail-kpi"><span>一次利益 / 利益率</span><strong class="${isProfitConfirmed(r)?(r.margin>=0?'profit-positive':'profit-negative'):''}">${isProfitConfirmed(r)?`${fmt(r.margin)}円 / ${rate.toFixed(1)}%`:'― / ―'}</strong></div>
+            <div class="route-detail-kpi"><span>一次利益 / 利益率</span><strong class="${isProfitConfirmed(r)?(r.margin>=0?'profit-positive':'profit-negative'):''}">${isProfitConfirmed(r)?`${fmt(r.margin)}円 / ${rate===null?'―':rate.toFixed(1)+'%'}`:'― / ―'}</strong></div>
           </div>
+          <div class="saas-content-card" style="box-shadow:none;padding:16px;margin-bottom:12px">
+            <strong>連動・登録状況</strong>
+            <div style="font-size:12px;line-height:1.9;margin-top:8px">
+              作業者：${esc(r.worker||'未取得')}<br>
+              作業者マスタ：${r.workerRegistered?'登録済み':'未登録・照合不可'}<br>
+              原票明細：${slips.length?fmt(slips.length)+'件':'紐付く明細なし'}<br>
+              売上・利益：${isProfitConfirmed(r)?'連動確定':'未確定・要照合'}<br>
+              傭車料：${paymentText(r)}<br>
+              判定理由：${esc(r.status||r.linkLevel||'未照合')}
+            </div>
+            ${!r.workerRegistered?'<p style="font-size:12px;margin-top:8px">作業者名がある場合はマスタ管理で同名・所属会社・適用日を確認してください。名前が未取得の場合は元資料を確認してください。</p>':''}
+          </div>
+            ${!r.workerRegistered&&r.worker?'<button class="btn btn-primary" type="button" onclick="ROUTE_ANALYSIS_UI.registerRouteWorker('+esc(JSON.stringify(r.routeId))+')">作業者マスタで登録・確認</button>':''}
           <div class="saas-content-card" style="box-shadow:none">
             <div class="saas-content-head"><div><strong>原票明細</strong><span>${fmt(slips.length)}件</span></div><span class="route-status ${statusClass(r.linkLevel)}">${esc(r.linkLevel||'未照合')}</span></div>
             <div class="scroll-x"><table class="tbl saas-table"><thead><tr><th>原票番号</th><th>荷主</th><th>商品・カテゴリ</th><th>エリア</th><th class="r">売上</th><th>照合</th></tr></thead><tbody>
@@ -705,6 +895,34 @@
         </div>
       </section>
     </div>`;
+  }
+
+  let pendingWorkerReturn=null;
+  function hasPendingWorkerReturn(){return !!pendingWorkerReturn;}
+  function returnFromWorkerMaster(){
+    if(!pendingWorkerReturn)return;
+    const ym=pendingWorkerReturn.ym;
+    pendingWorkerReturn=null;
+    if(ym){STATE.selYM=ym;const sel=document.getElementById('route-ym-select');if(sel)sel.value=ym;}
+    window.LEDGER?.invalidate?.();
+    window.NAV?.go?.('route-analysis');
+  }
+  function registerRouteWorker(routeId){
+    const r=currentRows.find(x=>x.routeId===routeId);
+    if(!r || !String(r.worker||'').trim()){window.UI?.toast?.('作業者名が未取得です。元資料を確認してください。','error');return;}
+    pendingWorkerReturn={ym:document.getElementById('route-ym-select')?.value||''};
+    closeDetail();
+    window.DATA_MANAGEMENT_NAV?.go?.('worker-master');
+    window.WORKER_MASTER_UI?.showTab?.('worker');
+    const table=document.querySelector('#worker-master-table tbody');
+    if(!table){window.UI?.toast?.('マスタ管理画面を開いてください。','error');return;}
+    const existingName=window.WORKERS?.all?.().some(w=>norm(w?.workerName)===norm(r.worker));
+    if(existingName){window.UI?.toast?.('同名または表記ゆれの登録があります。新規追加せず、既存の作業者コード・所属会社・適用期間を確認してください。');return;}
+    window.WORKER_MASTER_UI.addRow({workerName:r.worker,analysisTarget:true});
+    const last=table.querySelector('tr[data-worker-row]:last-child');
+    last?.scrollIntoView?.({block:'center'});
+    last?.querySelector('.wm-code')?.focus();
+    window.UI?.toast?.('作業者名を仮入力しました。コード・所属会社・有効期間を確認して保存後、配送分析へ戻ってください。');
   }
 
   function closeDetail(){
@@ -719,12 +937,13 @@
     const q=String(document.getElementById('route-search')?.value || '').trim();
     const period=ym && ym.length===6 ? `${ym.slice(0,4)}年${Number(ym.slice(4,6))}月` : ym;
     const filters=[company && `所属会社:${company}`, type && `運行区分:${type}`, q && `検索:${q}`].filter(Boolean).join(' / ');
-    return {ym,period,filters};
+    return {ym,period,filters,key:JSON.stringify([ym,company,type,q])};
   }
 
   function buildExportData(){
-    const ctx=exportContext();
-    const exportRows=filteredRowsFromCurrentControls();
+    const ctx=readyExportContext();
+    if(!ctx)return null;
+    const exportRows=currentRows;
     const rows=exportRows.map(r=>[
       r.date || '',
       r.headNumber || '',
@@ -732,7 +951,7 @@
       r.companyName || '未設定',
       r.operationType || '',
       Number(r.count)||0,
-      isProfitConfirmed(r) ? (Number(r.sales)||0) : '未連動',
+      salesCellValue(r),
       // D4-35: 未確定の傭車料（NO_RECORD/SOURCE_NOT_REGISTERED/UNKNOWN_AMOUNT）を
       // 0円として出力しない。ZERO_PAYMENTだけは資料に基づく確定値のため数値0を出す。
       // Legacy経路（paymentStatus未定義）は既存動作（Number(r.payment)||0）を維持する。
@@ -768,7 +987,7 @@
           label:'集計',
           // D4-35: 傭車支払は金額確定便だけの合計であることが分かるよう、
           // 見出し自体に明記する（未確定便が混在していても全便確定に見せない）。
-          columns:['対象便数','配送件数','売上','傭車支払（金額確定便のみ）','傭車料未確定便数','一次利益','利益率'],
+          columns:['対象便数','配送件数','連動確定売上（部分集計）','傭車支払（金額確定便のみ）','傭車料未確定便数','連動確定一次利益（部分集計）','利益率'],
           rows:[[exportRows.length,totalCount,confirmedRows.length?totalSales:'未連動',totalPay,unconfirmedPaymentCount,confirmedRows.length?totalMargin:'未確定',confirmedRows.length&&totalSales ? totalMargin/totalSales*100 : '']]
         }],
         columns:['配達日','便・ヘッドNo','作業者','所属会社','運行区分','件数','売上','傭車支払','傭車料状態','一次利益','利益率(%)','状態'],
@@ -777,17 +996,21 @@
     };
   }
 
-  function exportExcel(){
-    if(!window.EXPORT_SERVICE){ if(window.UI?.toast) window.UI.toast('出力機能を読み込めませんでした','error'); return; }
-    EXPORT_SERVICE.toExcel(buildExportData()).catch(e=>{
+  async function exportExcel(){
+    if(!window.EXPORT_SERVICE){ window.UI?.toast?.('出力機能を読み込めませんでした','error'); return; }
+    const data=buildExportData();
+    if(!data){ window.UI?.toast?.('表示の更新完了後にExcelを出力してください。','error'); return; }
+    try{ await EXPORT_SERVICE.toExcel(data); }
+    catch(e){
       console.error('[route_analysis export]',e);
-      if(window.UI?.toast) window.UI.toast('Excel出力に失敗しました','error');
-    });
+      window.UI?.toast?.('Excel出力に失敗しました','error');
+    }
   }
 
   function printView(){
     if(!window.EXPORT_SERVICE){ if(window.UI?.toast) window.UI.toast('出力機能を読み込めませんでした','error'); return; }
-    const ctx=exportContext();
+    const ctx=readyExportContext();
+    if(!ctx){ window.UI?.toast?.('表示の更新完了後に印刷してください。','error'); return; }
     EXPORT_SERVICE.toPrint({
       title:'便別採算',
       center:(typeof CENTER !== 'undefined' && CENTER?.name) || '',
@@ -795,9 +1018,61 @@
     });
   }
 
+  function buildAllocationAuditCsv(audits){
+    const safe=v=>{
+      let value=String(v??'');
+      if(/^[\s\u0000-\u001f]*[=+@-]/.test(value))value="'"+value;
+      return '"'+value.replace(/"/g,'""')+'"';
+    };
+    const rows=[['配達日','センターヘッド','原票番号','原票ID','荷主コード','判定','ID一致ヘッド','番号のみ一致ヘッド','荷主未確認ヘッド','荷主相違ヘッド']];
+    audits.forEach(a=>(a.slipAudit||[]).forEach(x=>rows.push([
+      a.date,a.headNumber,x.slipNo,x.slipId,x.shipperCode,
+      x.allocationStatus==='ASSIGNED_TO_OTHER_HEAD'?'原票ID一致':(x.numberOnlyHeadNumbers||[]).length?'番号のみ一致（要確認）':(x.differentShipperHeadNumbers||[]).length?'荷主相違（重複候補外）':(x.unknownShipperHeadNumbers||[]).length?'荷主未確認・番号一致（要確認）':'割当先未確認',
+      (x.otherHeadNumbers||[]).join(' / '),(x.numberOnlyHeadNumbers||[]).join(' / '),
+      (x.unknownShipperHeadNumbers||[]).join(' / '),(x.differentShipperHeadNumbers||[]).join(' / ')
+    ])));
+    return '\uFEFF'+rows.map(row=>row.map(safe).join(',')).join('\r\n');
+  }
+
+  function exportAllocationAuditCsv(){
+    if(!latestAllocationAudit.length)return;
+    const blob=new Blob([buildAllocationAuditCsv(latestAllocationAudit)],{type:'text/csv;charset=utf-8;'});
+    const url=URL.createObjectURL(blob);
+    const link=document.createElement('a');
+    link.href=url;link.download='allocation_audit_'+latestAllocationMonth+'.csv';
+    document.body.appendChild(link);link.click();link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function buildSalesReconciliationCsv(details){
+    const safe=v=>{
+      let value=String(v??'');
+      if(typeof v!=='number' && /^[\s\u0000-\u001f]*[=+@-]/.test(value))value="'"+value;
+      return '"'+value.replace(/"/g,'""')+'"';
+    };
+    const rows=[['原票番号','原票ID','荷主コード','帳票存在状況','照合判定','作業者別売上','荷主別売上','差額（荷主別－作業者別）']];
+    details.forEach(x=>rows.push([x.slipNo,x.slipId,x.shipperCode,x.presence,x.status,x.workerAmount,x.shipperAmount,x.difference]));
+    return '\uFEFF'+rows.map(row=>row.map(safe).join(',')).join('\r\n');
+  }
+  function exportSalesReconciliationCsv(){
+    if(!latestSalesReconciliation.length)return;
+    const blob=new Blob([buildSalesReconciliationCsv(latestSalesReconciliation)],{type:'text/csv;charset=utf-8;'});
+    const url=URL.createObjectURL(blob);
+    const link=document.createElement('a');
+    link.href=url;link.download='sales_reconciliation_'+latestAllocationMonth+'.csv';
+    document.body.appendChild(link);link.click();link.remove();
+    URL.revokeObjectURL(url);
+  }
+  let latestSalesReconciliation=[];
+  let latestAllocationAudit=[];
+  let latestAllocationMonth='';
   let renderToken=0;
   async function render(){
     const token=++renderToken;
+    renderedExportContext=null;
+    latestSalesReconciliation=[];
+    latestAllocationAudit=[];
+    latestAllocationMonth='';
     setup();
     const sel=document.getElementById('route-ym-select');
     const legacyMonths=window.LEDGER?.availableMonths ? LEDGER.availableMonths() : [...new Set([...(STATE.routeData||[]).map(x=>x.ym), ...(STATE.workerCsvData||[]).map(x=>x.ym), ...(STATE.datasets||[]).map(x=>x.ym)])].filter(Boolean).sort();
@@ -816,12 +1091,15 @@
       const diagnostic=document.getElementById('route-diagnostic');
       if(diagnostic) diagnostic.innerHTML='<div class="msg msg-info">確認済みデータを読み込んでいます…</div>';
       ledger=await CANONICAL_ROUTE_LEDGER.buildMonth(ym);
-      if(token!==renderToken)return;
+      if(token!==renderToken || (sel?.value||'')!==ym)return;
     }else{
       ledger=window.LEDGER?.buildMonth ? LEDGER.buildMonth(ym) : {routes:joinedRows(ym),diagnostics:null,source:'LEGACY_FALLBACK'};
     }
     const allRows=enrichRouteRows(ledger.routes || []);
     const diag=ledger.diagnostics;
+    latestAllocationAudit=ledger.source==='CANONICAL'?(diag?.allocationAudit||[]):[];
+    latestAllocationMonth=ym;
+    latestSalesReconciliation=ledger.source==='CANONICAL'&&diag?.salesReconciliation?.available?(diag.salesReconciliation.details||[]):[];
 
     const companySel=document.getElementById('route-company-select');
     const typeSel=document.getElementById('route-type-select');
@@ -835,10 +1113,12 @@
     const type=typeSel?.value||'';
     const q=String(document.getElementById('route-search')?.value||'').trim().toLowerCase();
     const rows=allRows.filter(r=>(!company||r.companyName===company)&&(!type||r.operationType===type)&&(!q||`${r.worker} ${r.headNumber} ${r.companyName}`.toLowerCase().includes(q)));
+    currentAllRows=allRows;
     currentRows=rows;
 
     const totalCount=rows.reduce((s,r)=>s+r.count,0);
     const confirmedRows=rows.filter(isProfitConfirmed);
+    const unconfirmedSalesCount=rows.length-confirmedRows.length;
     const totalSales=confirmedRows.reduce((s,r)=>s+(Number(r.sales)||0),0);
     // D4-35: 未確定の傭車料（NO_RECORD/SOURCE_NOT_REGISTERED/UNKNOWN_AMOUNT）を
     // 0円扱いで合算しない。金額が確定している便（KNOWN/ZERO_PAYMENT、または
@@ -851,9 +1131,9 @@
     const kpi=document.getElementById('route-kpi');
     if(kpi) kpi.innerHTML=`
       <div class="kpi-card"><div class="kpi-label">対象便数</div><div class="kpi-value">${fmt(rows.length)}<small style="font-size:11px;margin-left:4px">便</small></div><div style="font-size:10px;color:var(--text3);margin-top:7px">配送 ${fmt(totalCount)}件</div></div>
-      <div class="kpi-card"><div class="kpi-label">売上</div><div class="kpi-value">${confirmedRows.length?`${fmt(totalSales)}<small style="font-size:11px;margin-left:4px">円</small>`:'未連動'}</div><div style="font-size:10px;color:var(--text3);margin-top:7px">完全連動 ${fmt(confirmedRows.length)}便${confirmedRows.length&&confirmedCount?` / 1件平均 ${fmt(totalSales/confirmedCount)}円`:''}</div></div>
-      <div class="kpi-card"><div class="kpi-label">傭車支払</div><div class="kpi-value">${fmt(totalPay)}<small style="font-size:11px;margin-left:4px">円</small></div><div style="font-size:10px;color:var(--text3);margin-top:7px">金額確定 ${fmt(paymentConfirmedRows.length)}便の支払合計${unconfirmedPaymentCount?`（未確定 ${fmt(unconfirmedPaymentCount)}便を除く）`:''}</div></div>
-      <div class="kpi-card"><div class="kpi-label">一次利益</div><div class="kpi-value ${confirmedRows.length?(confirmedMargin>=0?'profit-positive':'profit-negative'):''}">${confirmedRows.length?`${fmt(confirmedMargin)}<small style="font-size:11px;margin-left:4px">円</small>`:'未確定'}</div><div style="font-size:10px;color:var(--text3);margin-top:7px">${confirmedRows.length?`完全連動 ${fmt(confirmedRows.length)}便のみの集計${totalSales?`（利益率 ${(confirmedMargin/totalSales*100).toFixed(1)}%）`:''}`:'売上・傭車料が連動した便が確定後に表示'}</div></div>`;
+      <div class="kpi-card"><div class="kpi-label">連動確定売上（部分集計）</div><div class="kpi-value">${confirmedRows.length?`${fmt(totalSales)}<small style="font-size:11px;margin-left:4px">円</small>`:'未連動'}</div><div style="font-size:10px;color:var(--text3);margin-top:7px">完全連動 ${fmt(confirmedRows.length)}便${unconfirmedSalesCount?` / 未確定 ${fmt(unconfirmedSalesCount)}便は含まない`:''}${confirmedRows.length&&confirmedCount?` / 1件平均 ${fmt(totalSales/confirmedCount)}円`:''}</div></div>
+      <div class="kpi-card"><div class="kpi-label">金額確認済み傭車支払（部分集計）</div><div class="kpi-value">${fmt(totalPay)}<small style="font-size:11px;margin-left:4px">円</small></div><div style="font-size:10px;color:var(--text3);margin-top:7px">金額確定 ${fmt(paymentConfirmedRows.length)}便の支払合計${unconfirmedPaymentCount?`（未確定 ${fmt(unconfirmedPaymentCount)}便を除く）`:''}</div></div>
+      <div class="kpi-card"><div class="kpi-label">連動確定便の一次利益（部分集計）</div><div class="kpi-value ${confirmedRows.length?(confirmedMargin>=0?'profit-positive':'profit-negative'):''}">${confirmedRows.length?`${fmt(confirmedMargin)}<small style="font-size:11px;margin-left:4px">円</small>`:'未確定'}</div><div style="font-size:10px;color:var(--text3);margin-top:7px">${confirmedRows.length?`完全連動 ${fmt(confirmedRows.length)}便のみの集計${totalSales?`（利益率 ${(confirmedMargin/totalSales*100).toFixed(1)}%）`:''}`:'売上・傭車料が連動した便が確定後に表示'}</div></div>`;
 
     const diagnostic=document.getElementById('route-diagnostic');
     if(diagnostic && diag){
@@ -863,17 +1143,54 @@
       if(!diag.sourceStatus.productCsv) missing.push('荷主別CSV');
       if(!diag.sourceStatus.headPayment) missing.push('配達ヘッド傭車料（ROUTE_PAYMENT）');
       const notices=[];
+      const reconciliation=diag.salesReconciliation;
+      if(reconciliation){
+        if(!reconciliation.available){
+          const missingSales=[];
+          if(!diag.sourceStatus.workerCsv)missingSales.push('作業者別CSV');
+          if(!diag.sourceStatus.productCsv)missingSales.push('荷主別CSV');
+          notices.push('<div class="msg msg-info">売上帳票照合：'+(missingSales.length?'未登録 '+esc(missingSales.join('・')):'照合結果未生成（帳票登録済み）')+'。照合件数は未確定です。</div>');
+        }else{
+          notices.push('<details class="msg msg-info" open><summary>月別売上帳票照合（原票単位・収支集計未変更）</summary>'+
+            '金額一致 '+fmt(reconciliation.exact)+'件 / 金額不一致 '+fmt(reconciliation.variance)+'件 / 作業者別のみ '+fmt(reconciliation.workerOnly)+'件 / 荷主別のみ '+fmt(reconciliation.shipperOnly)+'件 / 両帳票なし '+fmt(reconciliation.neither)+'件 / 判定不能 '+fmt(reconciliation.unknown)+'件</details>');
+        }
+      }
+      if(reconciliation?.available && reconciliation.details?.length){
+        notices.push('<div class="msg msg-info"><button type="button" onclick="ROUTE_ANALYSIS_UI.exportSalesReconciliationCsv()">売上照合差異CSVを出力</button></div>');
+        const amount=v=>v==null?'未取得':fmt(v)+'円';
+        const labels={BOTH:'両帳票あり',WORKER_ONLY:'作業者別のみ',SHIPPER_ONLY:'荷主別のみ',NEITHER:'両帳票なし',UNKNOWN:'判定不能'};
+        notices.push('<details class="msg msg-info"><summary>売上照合の差異明細を表示（'+fmt(reconciliation.details.length)+'件）</summary>'+
+          reconciliation.details.map(x=>esc(x.slipNo||'原票番号不明')+' / 荷主 '+esc(x.shipperCode||'未取得')+' / '+esc(labels[x.presence]||'判定不能')+(x.status==='UNKNOWN_AMOUNT'?' / 金額未確定（空欄・無効値）':'')+' / 作業者別 '+amount(x.workerAmount)+' / 荷主別 '+amount(x.shipperAmount)+' / 差額（荷主別－作業者別） '+amount(x.difference)).join('<hr>')+'</details>');
+      }
+      const allocationAudits=diag.allocationAudit||[];
+      const allocationAssigned=allocationAudits.reduce((sum,a)=>sum+(a.assignedCount||0),0);
+      const allocationUnassigned=allocationAudits.reduce((sum,a)=>sum+(a.unassignedCount||0),0);
+      const allocationUnknownShipper=allocationAudits.reduce((sum,a)=>sum+(a.unknownShipperCount||0),0);
+      const allocationNumberOnly=allocationAudits.reduce((sum,a)=>sum+(a.numberOnlyCount||0),0);
+      const allocationDifferentShipper=allocationAudits.reduce((sum,a)=>sum+(a.differentShipperCount||0),0);
+      const allocationUnknownShipperMatches=allocationAudits.reduce((sum,a)=>sum+(a.unknownShipperMatchCount||0),0);
+      const allocationByDate=new Map();
+      allocationAudits.forEach(a=>{
+        const d=String(a.date||'日付不明');
+        if(!allocationByDate.has(d))allocationByDate.set(d,{heads:0,assigned:0,numberOnly:0,unmatched:0});
+        const x=allocationByDate.get(d);
+        x.heads++;x.assigned+=a.assignedCount||0;x.numberOnly+=a.numberOnlyCount||0;x.unmatched+=a.unassignedCount||0;
+      });
+      if(allocationAudits.length) notices.push('<div class="msg msg-info">センター台帳の割当監査：'+fmt(allocationAudits.length)+'ヘッド / 現場割当候補 '+fmt(allocationAssigned)+'件 / ID不一致・番号一致 '+fmt(allocationNumberOnly)+'件 / 荷主未確認の番号一致 '+fmt(allocationUnknownShipperMatches)+'件 / 荷主相違 '+fmt(allocationDifferentShipper)+'件 / ID一致なし '+fmt(allocationUnassigned)+'件 / 荷主未取得 '+fmt(allocationUnknownShipper)+'件（集計未変更）</div>');
+      if(allocationAudits.length) notices.push('<div class="msg msg-info"><button type="button" onclick="ROUTE_ANALYSIS_UI.exportAllocationAuditCsv()">割当監査CSVを出力</button>（原票番号・ID・荷主・候補ヘッド）</div>');
+      if(allocationAudits.length) notices.push('<details class="msg msg-info"><summary>割当監査の日別集計を表示</summary>'+[...allocationByDate].sort((a,b)=>a[0].localeCompare(b[0])).map(([d,x])=>esc(d)+'：'+fmt(x.heads)+'ヘッド / ID一致 '+fmt(x.assigned)+'件 / 番号のみ一致 '+fmt(x.numberOnly)+'件 / ID一致なし '+fmt(x.unmatched)+'件').join('<hr>')+'</details>');
+      if(allocationAudits.length) notices.push('<details class="msg msg-info"><summary>割当監査の原票明細を表示</summary>'+allocationAudits.map(a=>esc(a.date)+' / '+esc(a.headNumber)+'：'+(a.slipAudit||[]).map(x=>esc(x.slipNo)+'［ID '+esc(x.slipId||'不明')+' / '+esc(x.shipperCode||'荷主未取得')+'］'+(x.allocationStatus==='ASSIGNED_TO_OTHER_HEAD'?'→ 割当候補ヘッド '+(x.otherHeadNumbers||[]).map(esc).join(','):((x.numberOnlyHeadNumbers||[]).length?'→ 番号一致・ID相違（要確認） '+(x.numberOnlyHeadNumbers||[]).map(esc).join(','):((x.differentShipperHeadNumbers||[]).length?'→ 荷主相違（重複候補外） '+(x.differentShipperHeadNumbers||[]).map(esc).join(','):((x.unknownShipperHeadNumbers||[]).length?'→ 荷主未確認・番号一致（要確認） '+(x.unknownShipperHeadNumbers||[]).map(esc).join(','):'→ 割当先未確認'))))).join('、')).join('<hr>')+'</details>');
       if(ledger.source==='CANONICAL') notices.push('<div class="msg msg-info">データ経路：Canonical（確認済みCURRENT SOURCEから再構築）</div>');
       else if(ledger.source==='LEGACY_FALLBACK') notices.push(`<div class="msg msg-warn">データ経路：旧データ互換表示。Canonicalへ移行できない理由：${esc(ledger.fallbackReason||'正規化SOURCE未登録')}</div>`);
       if(missing.length) notices.push(`<div class="msg msg-warn">不足データ：${missing.map(esc).join('、')}。データ管理から取り込んでください。</div>`);
       else notices.push(`<div class="msg msg-info">完全連動 <strong>${fmt(diag.fullyLinkedRoutes||0)}便</strong>　配達ヘッド ${fmt(diag.headLinkedRoutes||0)}便　未一致原票 ${fmt(diag.unmatchedRouteSlipCount)}件　傭車費未一致便 ${fmt(diag.routesWithoutPayment)}便</div>`);
       if((diag.unmatchedSalesDetails||[]).length) {
         const items=diag.unmatchedSalesDetails;
-        notices.push(`<details class="msg msg-warn" style="cursor:pointer"><summary>売上未一致の便 ${fmt(items.length)}件（クリックで詳細）</summary><div style="margin-top:8px;font-weight:400">${items.map(x=>`${esc(x.date)} / ヘッド ${esc(x.headNumber)} / ${esc(x.status)} / 原票 ${(x.slipNos||[]).map(esc).join('、')||'取得なし'}`).join('<br>')}</div></details>`);
+        notices.push(`<details class="msg msg-warn" style="cursor:pointer"><summary>売上未一致の便 ${fmt(items.length)}件（クリックで詳細）</summary><div style="margin-top:8px;font-weight:400">${items.map(x=>diagnosticRouteButton(x,` / 原票 ${(x.slipNos||[]).map(esc).join('、')||'取得なし'}`)).join('')}</div></details>`);
       }
       if((diag.unmatchedPaymentDetails||[]).length) {
         const items=diag.unmatchedPaymentDetails;
-        notices.push(`<details class="msg msg-warn" style="cursor:pointer"><summary>傭車料未一致の便 ${fmt(items.length)}件（クリックで詳細）</summary><div style="margin-top:8px;font-weight:400">${items.map(x=>`${esc(x.date)} / ヘッド ${esc(x.headNumber)} / ${esc(x.status)}`).join('<br>')}</div></details>`);
+        notices.push(`<details class="msg msg-warn" style="cursor:pointer"><summary>傭車料未一致の便 ${fmt(items.length)}件（クリックで詳細）</summary><div style="margin-top:8px;font-weight:400">${items.map(x=>diagnosticRouteButton(x,'')).join('')}</div></details>`);
       }
       if((diag.unregisteredWorkers||[]).length) {
         const n = diag.unregisteredWorkers.length;
@@ -885,15 +1202,16 @@
     const count=document.getElementById('route-result-count');
     if(count) count.textContent=`${fmt(rows.length)}件`;
     const body=document.getElementById('route-tbody');
-    if(body) body.innerHTML=rows.length?rows.map(r=>{const rate=marginRate(r);return `<tr onclick="ROUTE_ANALYSIS_UI.openDetail('${esc(r.routeId)}')">
+    if(body) body.innerHTML=rows.length?rows.map(r=>{const rate=marginRate(r);return `<tr onclick="ROUTE_ANALYSIS_UI.openDetail(decodeURIComponent('${encodeURIComponent(String(r.routeId||'')).replace(/'/g,'%27')}'))">
       <td>${esc(r.date)}</td><td><strong>${esc(r.headNumber)}</strong></td><td>${esc(r.worker||'未取得')}</td><td>${r.workerRegistered?`${esc(r.companyName||'未設定')}<div style="font-size:10px;color:var(--text3);margin-top:2px">${esc(r.operationType||'')}</div>`:'<span class="route-status warn">未登録</span>'}</td>
       <td class="r">${fmt(r.count)}件</td><td class="r">${salesText(r)}</td><td class="r">${paymentText(r)}</td><td class="r"><strong class="${isProfitConfirmed(r)?(r.margin>=0?'profit-positive':'profit-negative'):''}">${marginText(r)}</strong></td><td class="r">${isProfitConfirmed(r)&&rate!==null?rate.toFixed(1)+'%':'—'}</td><td><span class="route-status ${statusClass(r.linkLevel)}">${esc(r.linkLevel||'未照合')}</span><div style="font-size:10px;color:var(--text3);margin-top:3px">${esc(r.status||'')}</div></td>
     </tr>`}).join(''):`<tr><td colspan="10" style="padding:38px;text-align:center;color:var(--text3)">条件に一致する便がありません。</td></tr>`;
 
     const cards=document.getElementById('route-card-grid');
-    if(cards) cards.innerHTML=rows.length?rows.map(r=>{const rate=marginRate(r);return `<article class="route-profit-card" onclick="ROUTE_ANALYSIS_UI.openDetail('${esc(r.routeId)}')"><div class="route-card-top"><div><div class="route-card-date">${esc(r.date)}</div><div class="route-card-title">${esc(r.headNumber)}</div><div class="route-card-worker">${esc(r.companyName||'未設定')} / ${esc(r.worker||'未取得')}</div></div><div><div class="route-card-profit-label">一次利益</div><div class="route-card-profit ${isProfitConfirmed(r)?(r.margin>=0?'profit-positive':'profit-negative'):''}">${marginText(r)}</div><div style="text-align:right;margin-top:5px"><span class="route-status ${statusClass(r.linkLevel)}">${esc(r.linkLevel||'未照合')}</span></div></div></div><div class="route-card-metrics"><div>売上<strong>${salesText(r)}</strong></div><div>傭車支払<strong>${paymentText(r)}</strong></div><div>利益率<strong>${isProfitConfirmed(r)&&rate!==null?rate.toFixed(1)+'%':'—'}</strong></div></div></article>`}).join(''):`<div style="grid-column:1/-1;padding:38px;text-align:center;color:var(--text3)">条件に一致する便がありません。</div>`;
+    if(cards) cards.innerHTML=rows.length?rows.map(r=>{const rate=marginRate(r);return `<article class="route-profit-card" onclick="ROUTE_ANALYSIS_UI.openDetail(decodeURIComponent('${encodeURIComponent(String(r.routeId||'')).replace(/'/g,'%27')}'))"><div class="route-card-top"><div><div class="route-card-date">${esc(r.date)}</div><div class="route-card-title">${esc(r.headNumber)}</div><div class="route-card-worker">${esc(r.companyName||'未設定')} / ${esc(r.worker||'未取得')}</div></div><div><div class="route-card-profit-label">一次利益</div><div class="route-card-profit ${isProfitConfirmed(r)?(r.margin>=0?'profit-positive':'profit-negative'):''}">${marginText(r)}</div><div style="text-align:right;margin-top:5px"><span class="route-status ${statusClass(r.linkLevel)}">${esc(r.linkLevel||'未照合')}</span></div></div></div><div class="route-card-metrics"><div>売上<strong>${salesText(r)}</strong></div><div>傭車支払<strong>${paymentText(r)}</strong></div><div>利益率<strong>${isProfitConfirmed(r)&&rate!==null?rate.toFixed(1)+'%':'—'}</strong></div></div></article>`}).join(''):`<div style="grid-column:1/-1;padding:38px;text-align:center;color:var(--text3)">条件に一致する便がありません。</div>`;
     setView(viewMode);
+    renderedExportContext=exportContext();
   }
 
-  window.ROUTE_ANALYSIS_UI={render,setup,importFiles,importHeadPaymentFiles,parseDeliveryPdf:parsePdf,joinedRows,setView,openDetail,closeDetail,exportExcel,printView};
+  window.ROUTE_ANALYSIS_UI={render,setup,importFiles,importHeadPaymentFiles,parseDeliveryPdf:parsePdf,joinedRows,setView,openDetail,openDiagnosticRoute,closeDetail,registerRouteWorker,hasPendingWorkerReturn,returnFromWorkerMaster,exportExcel,exportAllocationAuditCsv,exportSalesReconciliationCsv,printView,_internal:{buildAllocationAuditCsv,buildSalesReconciliationCsv,parsePageRoutes,mergeDeliveryCurrentRecords,countLegacyOnlyRoutes}};
 })();

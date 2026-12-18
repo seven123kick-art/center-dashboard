@@ -240,9 +240,12 @@
         source_worker1_label:clean(r?.worker)||null,
         source_page_number:Number.isFinite(Number(r?._source_page))?Number(r._source_page):null,
       };
+      // A daily PDF import may accumulate into a monthly CURRENT batch.
+      // Route-local row indexes alone collide across different PDF files.
+      const recordKey=slipNo=>`DELIVERY_LIST:${fileId||'UNSPECIFIED_FILE'}:${deliveryDate}:${headNo}:${slipNo||'HEAD'}`;
       if(!slips.length){
-        out.push({...base,slip_no:null,source_record_id:`DELIVERY_LIST:${fileId}:${routeIndex+1}:HEAD`,source_row_index:routeIndex+1});
-      } else slips.forEach((slipNo,slipIndex)=>out.push({...base,slip_no:slipNo,source_record_id:`DELIVERY_LIST:${fileId}:${routeIndex+1}:${slipIndex+1}`,source_row_index:routeIndex+1}));
+        out.push({...base,slip_no:null,source_record_id:recordKey(null),source_row_index:routeIndex+1});
+      } else slips.forEach(slipNo=>out.push({...base,slip_no:slipNo,source_record_id:recordKey(slipNo),source_row_index:routeIndex+1}));
     });
     return out;
   }
