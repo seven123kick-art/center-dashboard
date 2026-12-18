@@ -16,7 +16,7 @@
 
   const arr=v=>Array.isArray(v)?v:[];
   const clean=v=>String(v??'').trim();
-  const finite=v=>v!==null&&v!==undefined&&v!==''&&Number.isFinite(Number(v));
+  const finite=v=>(typeof v==='number'||(typeof v==='string'&&v.trim()!==''))&&Number.isFinite(Number(v));
   const cache=new Map();
 
   function paymentState(pay,hasPaymentBatch){
@@ -237,22 +237,28 @@
       for(const item of arr(e.RECONCILIATION_RESULT)){
         if(item.metric!=='SALES_AMOUNT')continue;
         const presence=item.source_presence;
-        if(presence==='BOTH'&&item.status==='EXACT')salesReconciliation.exact++;
-        else if(presence==='BOTH'&&item.status==='SOURCE_VARIANCE')salesReconciliation.variance++;
+        // UNKNOWN_AMOUNT takes precedence over presence buckets. Retain presence
+        // in detail/CSV so "present but blank" cannot be mistaken for an absent source.
+        const missingAmount=((presence==='BOTH'||presence==='WORKER_ONLY')&&!finite(item.left_value))
+          ||((presence==='BOTH'||presence==='SHIPPER_ONLY')&&!finite(item.right_value));
+        const status=missingAmount?'UNKNOWN_AMOUNT':item.status;
+        if(status==='UNKNOWN_AMOUNT')salesReconciliation.unknown++;
+        else if(presence==='BOTH'&&status==='EXACT')salesReconciliation.exact++;
+        else if(presence==='BOTH'&&status==='SOURCE_VARIANCE')salesReconciliation.variance++;
         else if(presence==='WORKER_ONLY')salesReconciliation.workerOnly++;
         else if(presence==='SHIPPER_ONLY')salesReconciliation.shipperOnly++;
         else if(presence==='NEITHER')salesReconciliation.neither++;
         else salesReconciliation.unknown++;
-        if(presence!=='BOTH'||item.status!=='EXACT'){
+        if(presence!=='BOTH'||status!=='EXACT'){
           salesReconciliation.details.push({
             slipNo:slipNoById.get(item.target_id)||'',
             slipId:clean(item.target_id),
             shipperCode:shipperCodesBySlipNo.get(item.target_id)||'',
             presence:presence||'UNKNOWN',
-            status:clean(item.status),
+            status:clean(status),
             workerAmount:finite(item.left_value)?Number(item.left_value):null,
             shipperAmount:finite(item.right_value)?Number(item.right_value):null,
-            difference:finite(item.difference)?Number(item.difference):null
+            difference:status!=='UNKNOWN_AMOUNT'&&finite(item.difference)?Number(item.difference):null
           });
         }
       }
