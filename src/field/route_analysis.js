@@ -342,87 +342,232 @@
     }catch(_){ return true; } // 読めない場合は既存の解析処理側の判定に委ねる（過検知を避ける）
   }
 
+  // DELIVERY_LIST is imported per delivery day but CURRENT is monthly.
+  // Keep existing date/head/slip evidence; a repeated PDF is not a new delivery.
+  // Do not infer deletion from an omitted slip or promote legacy rows into SOURCE.
+  const deliveryRouteKey=r=>JSON.stringify([String(r?.delivery_date||r?.date||'').trim(),String(r?.head_no||r?.headNumber||'').trim()]);
+  const deliveryRecordKey=r=>JSON.stringify([deliveryRouteKey(r),String(r?.slip_no??'').trim()]);
+  function mergeDeliveryCurrentRecords(prior,incoming,ym){
+    const recordsByKey=new Map();
+    const checkRows=rows=>{
+      for(const row of rows){
+        if(!row||row.document_type!=='DELIVERY_LIST'||String(row.delivery_date||'').replace(/\D/g,'').slice(0,6)!==ym||!String(row.head_no||'').trim()||!row.source_record_id)
+          throw new Error('正規化配達持出データの年月・ヘッド・原票キーに不備があります。CURRENTは変更していません。');
+        const key=deliveryRecordKey(row), old=recordsByKey.get(key);
+        if(!old){recordsByKey.set(key,row);continue;}
+        // Keep an existing source row unless the new observation supplies a
+        // previously missing label or explicitly re-observes a deleted record.
+        if((old.is_deleted&&!row.is_deleted)||(!old.source_worker1_label&&row.source_worker1_label&&!row.is_deleted)){
+          recordsByKey.set(key,row);
+        }
+      }
+    };
+    const labelsByRoute=new Map();
+    for(const row of [...prior,...incoming]){
+      if(row?.is_deleted||!String(row?.source_worker1_label||'').trim())continue;
+      const route=deliveryRouteKey(row), label=norm(row.source_worker1_label);
+      const comparable=(label==='北さいたまセンター'||label==='北埼玉センター')?'北埼玉センター':label;
+      const old=labelsByRoute.get(route);
+      if(old&&old!==comparable)throw new Error('同日・同ヘッドの作業者表記が既存資料と異なります。元資料を確認してください。CURRENTは変更していません。');
+      labelsByRoute.set(route,comparable);
+    }
+    checkRows(prior);
+    const beforeKeys=new Set(recordsByKey.keys());
+    const beforeRows=new Map(recordsByKey);
+    checkRows(incoming);
+    const records=[...recordsByKey.values()];
+    const added=records.filter(x=>!beforeKeys.has(deliveryRecordKey(x))).length;
+    const updated=records.filter(x=>beforeKeys.has(deliveryRecordKey(x))&&beforeRows.get(deliveryRecordKey(x))!==x).length;
+    return {records,added,updated,unchanged:added===0&&updated===0&&records.length===prior.length};
+  }
+
+  function countLegacyOnlyRoutes(legacyRoutes,records){
+    const active=records.filter(r=>!r.is_deleted);
+    const routeKeys=new Set(active.map(deliveryRouteKey));
+    const slipKeys=new Set(active.map(deliveryRecordKey));
+    return (legacyRoutes||[]).filter(r=>{
+      if(!r?.headNumber||!r?.date)return false;
+      const key=deliveryRouteKey(r);
+      if(!routeKeys.has(key))return true;
+      return (r.slips||[]).some(s=>!slipKeys.has(deliveryRecordKey({date:r.date,headNumber:r.headNumber,slip_no:s})));
+    }).length;
+  }
+
+  let deliveryImportInProgress=false;
   async function importFiles(files,expectedYm=''){
     const all=[...files];
     const arr=all.filter(f=>/\.pdf$/i.test(f.name));
     const msg=document.getElementById('route-import-msg');
-    if (!arr.length) {
-      if (all.length && msg) msg.innerHTML='<span style="color:#991b1b;font-weight:700">この欄はPDF専用です。選択されたファイルはPDF形式ではありません。</span>';
-      return;
+    if(!arr.length||arr.length!==all.length){
+      const error='この欄はPDF専用です。選択されたファイルを確認してください。登録は行っていません。';
+      if(msg) msg.innerHTML='<span style="color:#991b1b;font-weight:700">'+esc(error)+'</span>';
+      return {ok:false,error};
     }
+    if(deliveryImportInProgress){
+      const error='配達持出PDFを取込中です。完了後に再実行してください。';
+      window.UI?.toast?.(error,'warn');
+      return {ok:false,error};
+    }
+    deliveryImportInProgress=true;
     try{
       if(msg) msg.innerHTML='<span style="color:#334155;font-weight:700">PDFを解析中です…</span>';
+      const repo=window.Repository?.NormalizedSource;
+      if(!repo?.loadCurrent||!repo?.saveBatch||!window.SOURCE_NORMALIZER?.normalizeDeliveryListRoutes)
+        throw new Error('正規化SOURCEの取込機能が未読込です。登録は行っていません。');
       const nonPdf=[];
-      for (const f of arr){ if(!(await isPdfMagicBytes(f))) nonPdf.push(f.name); }
-      if (nonPdf.length){
-        if(msg) msg.innerHTML=`<span style="color:#991b1b;font-weight:700">PDF形式ではないファイルが含まれています：${esc(nonPdf.join('、'))}。登録は行っていません。</span>`;
-        return;
-      }
+      for(const f of arr)if(!(await isPdfMagicBytes(f)))nonPdf.push(f.name);
+      if(nonPdf.length)throw new Error('PDF形式ではないファイルが含まれています：'+nonPdf.join('、')+'。登録は行っていません。');
       const byYm=new Map();
       const normalizedDeliveryByYm=new Map();
-      let parsedRouteCount = 0;
-      const allDiagnostics=[];
+      let headerOnlyRoutes=0;
       for(const f of arr){
         const routes=await parsePdf(f);
-        parsedRouteCount += routes.length;
-        if(window.SOURCE_NORMALIZER?.normalizeDeliveryListRoutes){
-          const normalized=SOURCE_NORMALIZER.normalizeDeliveryListRoutes(routes,{file_name:f.name,center_id:window.CENTER?.id||null});
-          for(const rec of normalized){ const nym=String(rec.year_month||''); if(!/^\d{6}$/.test(nym)) continue; if(!normalizedDeliveryByYm.has(nym)) normalizedDeliveryByYm.set(nym,[]); normalizedDeliveryByYm.get(nym).push(rec); }
+        // Header-only results can mean text extraction failed. Do not save a
+        // selected file if none of its routes has detail evidence.
+        if(!routes.length||!routes.some(r=>(r.slips||[]).length>0)){
+          const d=(routes._diagnostics||[]).slice(-6).map(x=>(x.engine||'?')+' P'+x.page+':日付='+(x.date||'×')+' / ヘッド='+(x.head||'×')+' / Text='+x.items+' / '+(x.source||''));
+          throw new Error(f.name+'：配達便・原票明細を確認できませんでした。登録は行っていません。診断: '+(d.join('、')||'PDF文字情報なし'));
         }
-        allDiagnostics.push({file:f.name,pages:routes._diagnostics||[]});
+        headerOnlyRoutes+=routes.filter(r=>!(r.slips||[]).length).length;
+        const normalized=SOURCE_NORMALIZER.normalizeDeliveryListRoutes(routes,{file_name:f.name,center_id:window.CENTER?.id||null});
+        if(!normalized.length)throw new Error(f.name+'：正規化SOURCEを生成できませんでした。登録は行っていません。');
+        for(const rec of normalized){
+          const nym=String(rec.year_month||'');
+          if(!/^\d{6}$/.test(nym))throw new Error(f.name+'：配達年月を確定できませんでした。');
+          if(!normalizedDeliveryByYm.has(nym))normalizedDeliveryByYm.set(nym,[]);
+          normalizedDeliveryByYm.get(nym).push(rec);
+        }
         for(const r of routes){
           const ym=ymOfDate(r.date);
-          if(!ym) continue;
-          if(!byYm.has(ym)) byYm.set(ym,[]);
+          if(!ym)continue;
+          if(!byYm.has(ym))byYm.set(ym,[]);
           byYm.get(ym).push(r);
         }
       }
       const detectedYms=[...new Set([...byYm.keys(),...normalizedDeliveryByYm.keys()])].sort();
-      if(expectedYm && (detectedYms.length!==1 || detectedYms[0]!==expectedYm)){
-        const actual=detectedYms.length?detectedYms.map(x=>`${x.slice(0,4)}年${Number(x.slice(4))}月`).join('、'):'判定不能';
-        throw new Error(`PDF内部の配達日は ${actual} です。画面の対象年月 ${expectedYm.slice(0,4)}年${Number(expectedYm.slice(4))}月 と一致しないため保存を中止しました。`);
+      if(expectedYm&&(detectedYms.length!==1||detectedYms[0]!==expectedYm)){
+        const actual=detectedYms.length?detectedYms.map(x=>x.slice(0,4)+'年'+Number(x.slice(4))+'月').join('、'):'判定不能';
+        throw new Error('PDF内部の配達日は '+actual+' です。画面の対象年月 '+expectedYm.slice(0,4)+'年'+Number(expectedYm.slice(4))+'月 と一致しないため保存を中止しました。');
       }
-      STATE.routeData = Array.isArray(STATE.routeData) ? STATE.routeData : [];
-      for(const [ym,routes] of byYm){
-        const merged=new Map();
-        const old=(STATE.routeData.find(x=>x.ym===ym)?.routes || []);
-        [...old,...routes].forEach(r=>{
-          const key=`${r.date}|${r.headNumber}`;
-          const prev=merged.get(key)||{...r,slips:[]};
-          prev.worker=r.worker||prev.worker;
-          prev.slips=[...new Set([...(prev.slips||[]),...(r.slips||[])])];
-          merged.set(key,prev);
-        });
-        STATE.routeData=STATE.routeData.filter(x=>x.ym!==ym);
-        STATE.routeData.push({ym,routes:[...merged.values()],importedAt:new Date().toISOString(),source:'delivery_list_pdf'});
+
+      // Read and validate every affected CURRENT before any writes. If the
+      // existing batch cannot be read, never create a replacement from the new PDF.
+      const legacyData=Array.isArray(STATE.routeData)?STATE.routeData:[];
+      const plans=[];
+      for(const [ym,incoming] of normalizedDeliveryByYm){
+        const current=await repo.loadCurrent('DELIVERY_LIST',ym,{preferCache:false});
+        if(!current?.ok||!Array.isArray(current.records))
+          throw new Error(ym+'：登録済みCURRENTを確認できません。既存データを保護するため取込を中止しました。');
+        const priorId=current.batch?.batch_id||null;
+        if(current.manifest?.current_batch_id && current.manifest.current_batch_id!==priorId)
+          throw new Error(ym+'：CURRENTの参照が一致しません。保存を中止しました。');
+        const merged=mergeDeliveryCurrentRecords(current.records,incoming,ym);
+        const legacy=legacyData.find(x=>x.ym===ym);
+        const legacyOnly=countLegacyOnlyRoutes(legacy?.routes,merged.records);
+        // Initial migration must not hide previously visible legacy routes.
+        // Require their original PDFs; never invent normalized evidence from STATE.
+        if(!priorId&&legacyOnly)
+          throw new Error(ym+'：旧データの未収録便が '+legacyOnly+' 便あります。初回CURRENT登録には該当月の元PDF一式が必要です。登録は行っていません。');
+        plans.push({ym,priorId,legacyOnly,...merged,routes:byYm.get(ym)||[]});
       }
-      STATE.routeData.sort((a,b)=>a.ym.localeCompare(b.ym));
-      Repository.Storage.save();
-      if(window.CLOUD?.pushAll) SYNC_COORDINATOR.syncPush({onlyChanged:true}).then(r=>{ if(!r?.ok) throw new Error(r?.error||'クラウド同期に失敗しました'); }).catch(e=>{ console.warn('[D4-16] delivery list cloud sync failed',e); window.UI?.toast?.('配達持出データはローカル保存済みですが、クラウド同期に失敗しました','warn'); });
-      let normalizedDeliverySaved=0, normalizedDeliveryFailed=0;
-      if(window.Repository?.NormalizedSource?.saveBatch){
-        for(const [ym,records] of normalizedDeliveryByYm){
+
+      const successful=[];
+      const failures=[];
+      let unchangedMonths=0;
+      if(msg)msg.innerHTML='<span style="color:#334155;font-weight:700">既存CURRENTを保護しながら登録中です…</span>';
+      for(const plan of plans){
+        const {ym,priorId,records,unchanged}=plan;
+        try{
+          if(priorId&&unchanged){
+            // No new logical records. Verify that the observed revision is
+            // still current before accepting an idempotent re-import.
+            const verified=await repo.loadCurrent('DELIVERY_LIST',ym,{preferCache:false});
+            if(!verified?.ok||verified.batch?.batch_id!==priorId)throw new Error('CURRENTが変更されました。再取込してください。');
+            unchangedMonths++;
+            try{
+              await window.DATA_PIPELINE_STATUS?.setStage?.(ym,'DELIVERY_LIST','SOURCE','OK',{message:'PDF matches verified CURRENT'});
+              await window.DATA_PIPELINE_STATUS?.markNormalizedResult?.(ym,'DELIVERY_LIST',{ok:true,batch_id:priorId,record_count:verified.records.length});
+            }catch(_e){}
+          }else{
+            const suffix=(globalThis.crypto&&typeof globalThis.crypto.randomUUID==='function')?globalThis.crypto.randomUUID().replace(/-/g,''):Date.now()+'_'+Math.random().toString(36).slice(2,10);
+            const nr=await repo.saveBatch({document_type:'DELIVERY_LIST',period:ym,batch_id:'DELIVERY_LIST_'+ym+'_'+suffix,expected_current_batch_id:priorId,supersedes_batch_id:priorId,source_file_id:null,records,meta:{imported_at:new Date().toISOString()}});
+            if(!nr?.ok)throw new Error(nr?.error||'CURRENT保存を確認できませんでした。');
+            if(nr.period_index_ok===false)plan.indexWarning=true;
+          }
+          // Ensure the confirmed revision can be selected in the month list.
+          // A failed index write does not undo CURRENT; repair only this verified month.
           try{
-            const suffix=(globalThis.crypto&&typeof globalThis.crypto.randomUUID==='function')?globalThis.crypto.randomUUID().replace(/-/g,''):`${Date.now()}_${Math.random().toString(36).slice(2,10)}`;
-            const nr=await Repository.NormalizedSource.saveBatch({document_type:'DELIVERY_LIST',period:ym,batch_id:`DELIVERY_LIST_${ym}_${suffix}`,source_file_id:null,records,meta:{imported_at:new Date().toISOString()}});
-            if(nr?.ok) normalizedDeliverySaved++; else normalizedDeliveryFailed++;
-          }catch(e){ normalizedDeliveryFailed++; console.warn('[D3-8] DELIVERY_LIST normalized save failed',ym,e); }
+            const listed=await repo.listPeriods?.('DELIVERY_LIST');
+            if(!listed?.ok||!listed.periods?.includes(ym)){
+              const repaired=await repo.bootstrapPeriods?.('DELIVERY_LIST',[ym]);
+              plan.indexWarning=!repaired?.ok||!repaired.periods?.includes(ym);
+            }else plan.indexWarning=false;
+          }catch(_e){plan.indexWarning=true;}
+          successful.push(plan);
+        }catch(e){
+          failures.push({ym,error:e?.message||String(e)});
+          console.warn('[DELIVERY_LIST] CURRENT save not confirmed',ym,e);
         }
-      } else normalizedDeliveryFailed=normalizedDeliveryByYm.size;
-      if (!parsedRouteCount) {
-        const d=allDiagnostics.flatMap(x=>x.pages).slice(-6).map(x=>`${x.engine||'?'} P${x.page}:日付=${x.date||'×'} / ヘッド=${x.head||'×'} / Text=${x.items} / Op文字=${x.fallbackChars||0} / ${x.source||''}`).join('、');
-        if(msg) msg.innerHTML=`<span style="color:#991b1b;font-weight:700">PDFは読み込みましたが便を確定できませんでした。</span><br><span style="font-size:12px;color:#64748b">診断: ${esc(d||'PDF文字情報なし')}</span>`;
-        return;
       }
-      if(msg) msg.innerHTML=`<span style="color:#065f46;font-weight:700">${arr.length}ファイルから${parsedRouteCount}便を取り込みました。${normalizedDeliveryFailed?` <span style=\"color:#92400e\">/ 正規化SOURCE保存未確認 ${normalizedDeliveryFailed}ヶ月</span>`:` / 正規化SOURCE保存済 ${normalizedDeliverySaved}ヶ月`}</span>`;
-      render();
-      return {ok:normalizedDeliveryFailed===0,count:parsedRouteCount,savedMonths:normalizedDeliverySaved,failedMonths:normalizedDeliveryFailed};
+
+      // Update compatibility STATE only for months whose CURRENT was saved or
+      // verified unchanged; preserve all unrelated fields (e.g. headPayments).
+      let legacySaveOk=true;
+      if(successful.length){
+        const nextState=legacyData.slice();
+        let legacyChanged=false;
+        for(const plan of successful){
+          const idx=nextState.findIndex(x=>x.ym===plan.ym);
+          const previous=idx>=0?nextState[idx]:{};
+          const merged=new Map();
+          [...(previous.routes||[]),...plan.routes].forEach(r=>{
+            const key=deliveryRouteKey(r);
+            const prev=merged.get(key)||{...r,slips:[]};
+            prev.worker=r.worker||prev.worker;
+            prev.slips=[...new Set([...(prev.slips||[]),...(r.slips||[])])];
+            merged.set(key,prev);
+          });
+          const mergedRoutes=[...merged.values()];
+          if(idx<0||JSON.stringify(previous.routes||[])!==JSON.stringify(mergedRoutes)){
+            const next={...previous,ym:plan.ym,routes:mergedRoutes,importedAt:new Date().toISOString(),source:'delivery_list_pdf'};
+            if(idx>=0)nextState[idx]=next;else nextState.push(next);
+            legacyChanged=true;
+          }
+          window.LEDGER?.invalidate?.(plan.ym);
+          window.CANONICAL_ROUTE_LEDGER?.invalidate?.(plan.ym);
+        }
+        if(legacyChanged){
+          STATE.routeData=nextState.sort((a,b)=>a.ym.localeCompare(b.ym));
+          try{const saved=await Repository.Storage.save();if(saved===false)throw new Error('旧データ保存未確認');}
+          catch(e){legacySaveOk=false;console.warn('[DELIVERY_LIST] compatibility STATE save failed',e);}
+        }
+        if(legacyChanged&&legacySaveOk&&window.CLOUD?.pushAll)SYNC_COORDINATOR.syncPush({onlyChanged:true}).then(r=>{if(!r?.ok)throw new Error(r?.error||'クラウド同期に失敗しました');}).catch(e=>{console.warn('[DELIVERY_LIST] compatibility STATE cloud sync failed',e);window.UI?.toast?.('CURRENT登録済みですが、旧データの同期を確認できませんでした。','warn');});
+      }
+      const count=new Set([...byYm.values()].flat().map(deliveryRouteKey)).size;
+      const addedRecords=successful.reduce((sum,p)=>sum+p.added,0);
+      const updatedRecords=successful.reduce((sum,p)=>sum+p.updated,0);
+      const warningMonths=successful.filter(p=>p.indexWarning||p.legacyOnly).map(p=>p.ym+(p.indexWarning?' 月一覧未確認':'')+(p.legacyOnly?' 旧データのみ '+p.legacyOnly+'便':''));
+      const warnings=[...warningMonths,...(headerOnlyRoutes?['原票明細のないヘッド '+headerOnlyRoutes+'便（要確認）']:[]),...(!legacySaveOk?['旧データ互換保存未確認']:[])];
+      const error=failures.map(x=>x.ym+'：'+x.error).join('、');
+      const note=arr.length+'ファイル・取込対象 '+count+'便 / CURRENT確認済 '+successful.length+'ヶ月（追加 '+addedRecords+'原票行・更新 '+updatedRecords+'行・変更なし '+unchangedMonths+'ヶ月）';
+      if(msg)msg.innerHTML='<span style="color:'+(failures.length?'#991b1b':'#065f46')+';font-weight:700">'+esc(note+(error?' / 未確認 '+error:''))+'</span>'+(warnings.length?'<br><span style="color:#92400e">'+esc(warnings.join('、'))+'</span>':'');
+      // Await the actual render so caller can reliably inspect CURRENT-derived UI.
+      if(successful.length){
+        if(successful.length===1){
+          STATE.selYM=successful[0].ym;
+          const sel=document.getElementById('route-ym-select');
+          if(sel)sel.value=successful[0].ym;
+        }
+        try{await render();}
+        catch(e){console.warn('[DELIVERY_LIST] CURRENT confirmed but render failed',e);warnings.push('配送分析の表示更新未確認');if(msg)msg.innerHTML+='<br><span style="color:#92400e">配送分析の表示更新未確認</span>';}
+      }
+      return {ok:failures.length===0&&successful.length>0,count,savedMonths:successful.length,failedMonths:failures.length,addedRecords,updatedRecords,unchangedMonths,legacySaveOk,warnings,error:error||undefined};
     }catch(e){
       console.error(e);
-      if(msg) msg.innerHTML=`<span style="color:#991b1b;font-weight:700">取込エラー：${esc(e.message)}</span>`;
-      if(expectedYm) throw e;
+      if(msg)msg.innerHTML='<span style="color:#991b1b;font-weight:700">取込エラー：'+esc(e.message)+'</span>';
+      if(expectedYm)throw e;
       return {ok:false,error:e?.message||String(e)};
-    }
+    }finally{deliveryImportInProgress=false;}
   }
 
   function normalizeHeadPaymentDate(v){
@@ -1068,5 +1213,5 @@
     renderedExportContext=exportContext();
   }
 
-  window.ROUTE_ANALYSIS_UI={render,setup,importFiles,importHeadPaymentFiles,parseDeliveryPdf:parsePdf,joinedRows,setView,openDetail,openDiagnosticRoute,closeDetail,registerRouteWorker,hasPendingWorkerReturn,returnFromWorkerMaster,exportExcel,exportAllocationAuditCsv,exportSalesReconciliationCsv,printView,_internal:{buildAllocationAuditCsv,buildSalesReconciliationCsv,parsePageRoutes}};
+  window.ROUTE_ANALYSIS_UI={render,setup,importFiles,importHeadPaymentFiles,parseDeliveryPdf:parsePdf,joinedRows,setView,openDetail,openDiagnosticRoute,closeDetail,registerRouteWorker,hasPendingWorkerReturn,returnFromWorkerMaster,exportExcel,exportAllocationAuditCsv,exportSalesReconciliationCsv,printView,_internal:{buildAllocationAuditCsv,buildSalesReconciliationCsv,parsePageRoutes,mergeDeliveryCurrentRecords,countLegacyOnlyRoutes}};
 })();
