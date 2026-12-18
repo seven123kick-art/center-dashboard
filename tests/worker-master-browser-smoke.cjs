@@ -240,6 +240,124 @@ const { chromium } = require('playwright');
     throw Error('Payment diagnostic button failed to open route details');
   console.log('PASS: sales and payment diagnostic entries open matching route details');
 
+  // Build a real Canonical snapshot from synthetic normalized records.
+  // Use no customer/production data and never write to browser storage.
+  await page.evaluate(()=>{
+    window.ROUTE_ANALYSIS_UI.closeDetail();
+    const date='2026-06-06';
+    const record=(slip_no,amount,source_record_id)=>({
+      slip_no,amount,source_record_id,delivery_date:date,year_month:'202606',
+      source_shipper_code:'0102',source_work_name:'SMOKE TEST',unit_price:100,quantity:1
+    });
+    const snapshot=window.CANONICAL_BUILDER.buildSnapshotFromNormalizedSources({
+      routeData:[{ym:'202606',routes:[
+        {date,headNumber:'SYN-CENTER',worker:'北さいたまセンター',slips:['SYN-EXACT','SYN-NEITHER']},
+        {date,headNumber:'SYN-FIELD',worker:'SMOKE WORKER',slips:['SYN-EXACT','SYN-VARIANCE','SYN-WORKER','SYN-SHIPPER']}
+      ]}],
+      workerSalesRecords:[
+        record('SYN-EXACT',100,'W1'),record('SYN-VARIANCE',100,'W2'),record('SYN-WORKER',0,'W3')
+      ],
+      shipperAreaRecords:[
+        record('SYN-EXACT',100,'S1'),record('SYN-VARIANCE',0,'S2'),record('SYN-SHIPPER',0,'S3')
+      ]
+    });
+    snapshot.materialization={current_batches:{DELIVERY_LIST:true,WORKER_SALES:true,SHIPPER_AREA:true,ROUTE_PAYMENT:true}};
+    // Model the materializer's normalized payment join by canonical route ID.
+    snapshot.entities.ROUTE_PAYMENT=snapshot.entities.DELIVERY_ROUTE.map(r=>({
+      route_id:r.route_id,amount:50,absence_status:null
+    }));
+    const build=window.__smokeOriginal.canonical._internal.build;
+    const june=build(snapshot,'202606');
+    const diagnostic=june.diagnostics.salesReconciliation;
+    const counts=['exact','variance','workerOnly','shipperOnly','neither','unknown'].map(k=>diagnostic[k]);
+    if(!diagnostic.available||JSON.stringify(counts)!=='[1,1,1,1,1,0]')
+      throw Error('Canonical builder/ledger reconciliation counts: '+JSON.stringify(diagnostic));
+    if(!june.routes.some(r=>r.headNumber==='SYN-FIELD'&&r.profitabilityConfirmed&&r.sales===200&&r.payment===50&&r.margin===150))
+      throw Error('Fixture must include a route with confirmed sales/payment/profit');
+    const noResult=JSON.parse(JSON.stringify(snapshot));
+    delete noResult.entities.RECONCILIATION_RESULT;
+    const absent=JSON.parse(JSON.stringify(snapshot));
+    delete absent.materialization.current_batches.SHIPPER_AREA;
+    // Explicitly use the true ledger output; only monthly retrieval is stubbed.
+    window.__smokeAudit={june,noResult:build(noResult,'202606'),absent:build(absent,'202607')};
+    window.CANONICAL_ROUTE_LEDGER.availableMonths=async()=>['202606','202607'];
+    window.CANONICAL_ROUTE_LEDGER.buildMonth=async()=>window.__smokeAudit.noResult;
+  });
+  await page.evaluate(()=>window.ROUTE_ANALYSIS_UI.render());
+  const kpisWithoutAudit=await page.locator('#route-kpi').textContent();
+  if(!kpisWithoutAudit.includes('200')||!kpisWithoutAudit.includes('150'))
+    throw Error('Confirmed sales and profit required for audit invariance test');
+  const auditRegion=page.locator('#route-diagnostic');
+  const salesDownloadButton=auditRegion.getByRole('button',{name:'売上照合差異CSVを出力'});
+  if(!(await auditRegion.textContent()).includes('照合結果未生成（帳票登録済み）')||await salesDownloadButton.count())
+    throw Error('Registered sources without reconciliation results must not expose export');
+  await page.evaluate(()=>{window.CANONICAL_ROUTE_LEDGER.buildMonth=async ym=>ym==='202606'?window.__smokeAudit.june:window.__smokeAudit.absent;});
+  await page.evaluate(()=>window.ROUTE_ANALYSIS_UI.render());
+  const auditText=await auditRegion.textContent();
+  for(const label of ['金額一致 1件','金額不一致 1件','作業者別のみ 1件','荷主別のみ 1件','両帳票なし 1件','判定不能 0件']){
+    if(!auditText.includes(label))throw Error('Missing reconciliation summary: '+label);
+  }
+  if(await page.locator('#route-kpi').textContent()!==kpisWithoutAudit)
+    throw Error('Read-only audit altered financial KPIs');
+  const details=auditRegion.locator('details').filter({has:page.locator('summary').filter({hasText:'売上照合の差異明細を表示'})});
+  await details.locator('summary').evaluate(el=>el.click());
+  if(!await details.evaluate(el=>el.open))throw Error('Sales audit details did not open');
+  const detailText=await details.textContent();
+  for(const value of ['SYN-VARIANCE','差額（荷主別－作業者別） -100円','作業者別 0円 / 荷主別 未取得','作業者別 未取得 / 荷主別 0円','SYN-NEITHER']){
+    if(!detailText.includes(value))throw Error('Missing sales audit detail: '+value);
+  }
+  if(detailText.includes('SYN-EXACT'))throw Error('Exact match incorrectly included in differences');
+  const fs=require('node:fs');
+  async function readDownload(button,filename){
+    // The route view may be inactive because earlier navigation was isolated.
+    const pending=page.waitForEvent('download',{timeout:10000});
+    await button.evaluate(el=>el.click());
+    const download=await pending;
+    if(download.suggestedFilename()!==filename)throw Error('Unexpected CSV filename: '+download.suggestedFilename());
+    const csv=fs.readFileSync(await download.path(),'utf8');
+    if(!csv.startsWith('\uFEFF'))throw Error('CSV UTF-8 BOM missing');
+    return csv;
+  }
+  const salesCsv=await readDownload(salesDownloadButton,'sales_reconciliation_202606.csv');
+  const salesLines=salesCsv.slice(1).split('\r\n');
+  if(salesLines.length!==5||!salesLines[0].includes('"原票番号","原票ID","荷主コード","帳票存在状況","照合判定","作業者別売上","荷主別売上","差額（荷主別－作業者別）"'))
+    throw Error('Wrong sales reconciliation CSV header or row count');
+  const expectedSuffixes={
+    'SYN-VARIANCE':'"BOTH","SOURCE_VARIANCE","100","0","-100"',
+    'SYN-WORKER':'"WORKER_ONLY","SINGLE_SOURCE","0","",""',
+    'SYN-SHIPPER':'"SHIPPER_ONLY","SINGLE_SOURCE","","0",""',
+    'SYN-NEITHER':'"NEITHER","SINGLE_SOURCE","","",""'
+  };
+  for(const [slip,suffix] of Object.entries(expectedSuffixes)){
+    if(!salesLines.some(l=>l.startsWith('"'+slip+'",')&&l.endsWith(suffix)))
+      throw Error('Incorrect CSV amounts/status for '+slip);
+  }
+  console.log('PASS: Canonical audit counts, signed differences, zero vs missing, browser CSV download and invariant KPIs');
+
+  const allocationButton=auditRegion.getByRole('button',{name:'割当監査CSVを出力'});
+  const allocationCsv=await readDownload(allocationButton,'allocation_audit_202606.csv');
+  const allocationLines=allocationCsv.slice(1).split('\r\n');
+  if(allocationLines.length!==3||
+     !allocationLines.some(l=>l.includes('"SYN-EXACT"')&&l.includes('"原票ID一致","SYN-FIELD"'))||
+     !allocationLines.some(l=>l.includes('"SYN-NEITHER"')&&l.includes('"割当先未確認"')))
+    throw Error('Allocation audit CSV did not preserve same-day assignment evidence');
+  console.log('PASS: allocation audit browser CSV download and same-day head evidence');
+
+  // Change month through the actual control; incomplete source must clear prior export.
+  await page.locator('#route-ym-select').evaluate(el=>{el.value='202607';el.dispatchEvent(new Event('change',{bubbles:true}));});
+  await page.waitForFunction(()=>document.querySelector('#route-diagnostic')?.textContent.includes('売上帳票照合：未登録 荷主別CSV'));
+  if(await salesDownloadButton.count())throw Error('Previous-month sales export button remained visible');
+  const staleExport=await page.evaluate(()=>{
+    let called=0;
+    const before=URL.createObjectURL;
+    URL.createObjectURL=()=>{called++;return 'blob:synthetic';};
+    try{window.ROUTE_ANALYSIS_UI.exportSalesReconciliationCsv();}finally{URL.createObjectURL=before;}
+    return called;
+  });
+  if(staleExport)throw Error('Previous-month CSV remained exportable with missing source');
+  console.log('PASS: month change with missing source clears previous export');
+
+
 
 
 
