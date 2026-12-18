@@ -288,7 +288,7 @@ const { chromium } = require('playwright');
   if(!kpisWithoutAudit.includes('200')||!kpisWithoutAudit.includes('150'))
     throw Error('Confirmed sales and profit required for audit invariance test');
   const auditRegion=page.locator('#route-diagnostic');
-  const salesDownloadButton=auditRegion.getByRole('button',{name:'売上照合差異CSVを出力'});
+  const salesDownloadButton=auditRegion.locator('button').filter({hasText:'売上照合差異CSVを出力'});
   if(!(await auditRegion.textContent()).includes('照合結果未生成（帳票登録済み）')||await salesDownloadButton.count())
     throw Error('Registered sources without reconciliation results must not expose export');
   await page.evaluate(()=>{window.CANONICAL_ROUTE_LEDGER.buildMonth=async ym=>ym==='202606'?window.__smokeAudit.june:window.__smokeAudit.absent;});
@@ -334,7 +334,7 @@ const { chromium } = require('playwright');
   }
   console.log('PASS: Canonical audit counts, signed differences, zero vs missing, browser CSV download and invariant KPIs');
 
-  const allocationButton=auditRegion.getByRole('button',{name:'割当監査CSVを出力'});
+  const allocationButton=auditRegion.locator('button').filter({hasText:'割当監査CSVを出力'});
   const allocationCsv=await readDownload(allocationButton,'allocation_audit_202606.csv');
   const allocationLines=allocationCsv.slice(1).split('\r\n');
   if(allocationLines.length!==3||
