@@ -446,6 +446,16 @@
     const workerSalesBySlip = new Map();
     const workerAmountBySlip = new Map();
     const shipperAmountBySlip = new Map();
+    // Presence is evidence of a SOURCE row, not of a parseable amount.
+    // Once any row for an original slip has an unknown amount, its document
+    // total is unknown; never compare a partial sum with a complete total.
+    function accumulateAuditAmount(map, slipNo, value) {
+      if (map.has(slipNo) && map.get(slipNo) === null) return;
+      const known = (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) && Number.isFinite(Number(value));
+      if (!known) { map.set(slipNo, null); return; }
+      const sum = (map.get(slipNo) || 0) + Number(value);
+      map.set(slipNo, Number.isFinite(sum) ? sum : null);
+    }
     const consumedWorkerSales = new Set();
     const matchedStatusBySalesId = new Map();
 
@@ -497,9 +507,7 @@
       pushMapArray(workerSalesByExact, salesExactKey(r), detail);
       pushMapArray(workerSalesBySupport, salesSupportKey(r), detail);
       pushMapArray(workerSalesBySlip, slipNo, detail);
-      if (r.amount !== null && r.amount !== undefined && Number.isFinite(Number(r.amount))) {
-        workerAmountBySlip.set(slipNo, (workerAmountBySlip.get(slipNo) || 0) + Number(r.amount));
-      }
+      accumulateAuditAmount(workerAmountBySlip, slipNo, r.amount);
     });
 
     // 2) SHIPPER_AREAは荷主コード・商品・作業明細SOURCEとして利用する。
@@ -509,9 +517,7 @@
       const slipNo = safeString(r.slip_no).trim();
       if (!slipNo) return;
       const slip = ensureBusinessSlip(businessSlipsByNo, slipNo);
-      if (r.amount !== null && r.amount !== undefined && Number.isFinite(Number(r.amount))) {
-        shipperAmountBySlip.set(slipNo, (shipperAmountBySlip.get(slipNo) || 0) + Number(r.amount));
-      }
+      accumulateAuditAmount(shipperAmountBySlip, slipNo, r.amount);
       mergeBusinessSlipField(slip, 'shipper_reference_no', r.shipper_reference_no);
       mergeBusinessSlipField(slip, 'shipper_source_code', r.source_shipper_code);
       if (r.delivery_date) {
@@ -640,7 +646,9 @@
       let status = 'SINGLE_SOURCE';
       let difference = null;
       let ratio = null;
-      if (hasWorker && hasShipper) {
+      if ((hasWorker && left === null) || (hasShipper && right === null)) {
+        status = 'UNKNOWN_AMOUNT';
+      } else if (hasWorker && hasShipper) {
         difference = right - left;
         status = difference === 0 ? 'EXACT' : 'SOURCE_VARIANCE';
         if (left !== 0) ratio = right / left;
