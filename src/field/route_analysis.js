@@ -111,10 +111,13 @@
       .replace(/\s*20\d{2}[\/\-]\d{1,2}[\/\-]\d{1,2}\s+\d{1,2}:\d{2}(:\d{2})?.*$/,'')
       .replace(/\s*Page\s*\d+\s*\/\s*\d+.*$/i,'')
       .trim();
-    // 「○○センター」のみ（実際の作業者氏名を伴わない）は、ページヘッダーの
-    // センター名表記がそのまま作業者欄として誤抽出されたケースと判断し、
-    // 未確定（空）として扱う。実データを推測で確定しない。
-    if (/センター$/.test(worker) && worker.replace(/センター$/,'').length <= 6 && !/[　\s]/.test(worker.replace(/センター$/,''))) worker='';
+    // 北埼玉の配達持出リストには、割当前のセンターヘッドが「作業者」欄に
+    // 明記される場合がある。視覚行でラベル・コロン・既知の名称が揃った
+    // 場合だけSOURCE表記をそのまま保持し、割当監査に渡す。
+    // それ以外のセンター名は従来どおりヘッダーノイズとして未確定にする。
+    const explicitCenterWorker = /^(?:北さいたまセンター|北埼玉センター)$/.test(worker) &&
+      /(?:^|\s)作業者\s*[:：]\s*(?:北さいたまセンター|北埼玉センター)(?=\s|$)/.test(workerLine);
+    if (!explicitCenterWorker && /センター$/.test(worker) && worker.replace(/センター$/,'').length <= 6 && !/[　\s]/.test(worker.replace(/センター$/,''))) worker='';
 
     const slips=[...new Set((spaced.match(/(?:^|\D)([59]\d{11})(?=\D|$)/g)||[])
       .map(v=>(v.match(/[59]\d{11}/)||[])[0]).filter(Boolean))];
@@ -1048,5 +1051,5 @@
     setView(viewMode);
   }
 
-  window.ROUTE_ANALYSIS_UI={render,setup,importFiles,importHeadPaymentFiles,parseDeliveryPdf:parsePdf,joinedRows,setView,openDetail,openDiagnosticRoute,closeDetail,registerRouteWorker,hasPendingWorkerReturn,returnFromWorkerMaster,exportExcel,exportAllocationAuditCsv,exportSalesReconciliationCsv,printView,_internal:{buildAllocationAuditCsv,buildSalesReconciliationCsv}};
+  window.ROUTE_ANALYSIS_UI={render,setup,importFiles,importHeadPaymentFiles,parseDeliveryPdf:parsePdf,joinedRows,setView,openDetail,openDiagnosticRoute,closeDetail,registerRouteWorker,hasPendingWorkerReturn,returnFromWorkerMaster,exportExcel,exportAllocationAuditCsv,exportSalesReconciliationCsv,printView,_internal:{buildAllocationAuditCsv,buildSalesReconciliationCsv,parsePageRoutes}};
 })();
