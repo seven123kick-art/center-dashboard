@@ -193,6 +193,11 @@
 
     const current=await loadManifest(s.document_type,s.period);
     const priorId=current.manifest.current_batch_id;
+    // Opt-in optimistic precondition for a read/merge/write caller. Null is a
+    // meaningful expectation (first import); never silently merge on a newer CURRENT.
+    const checkExpected=Object.prototype.hasOwnProperty.call(input,'expected_current_batch_id');
+    const expected=clean(input.expected_current_batch_id)||null;
+    if(checkExpected&&expected!==priorId) return {ok:false,error:'CURRENT_BATCH_CHANGED',current_batch_id:priorId};
     // SKDL0003(CONFIRMED)は会社確定値でimmutable。同月の確定正本が既にある場合、
     // 内容差異のある新BatchでCURRENTを動かさない。同一内容の再投入だけ冪等成功とする。
     if(s.document_type==='PL_ACTUAL'&&priorId){
@@ -252,6 +257,13 @@
     if(existing>=0) manifest.batches[existing]=entry; else manifest.batches.push(entry);
     manifest.current_batch_id=batchId; manifest.updated_at=batch.saved_at;
 
+    // Recheck after uploading the immutable body. This is a conservative
+    // conflict check, not an atomic database CAS; the old CURRENT is left
+    // untouched if another writer's revision is already observable.
+    if(checkExpected){
+      const verified=await loadManifest(s.document_type,s.period);
+      if(verified.manifest.current_batch_id!==priorId) return {ok:false,error:'CURRENT_BATCH_CHANGED',batch_saved:true,batch_id:batchId,current_batch_id:verified.manifest.current_batch_id};
+    }
     const manifestSave=await cloud().pushRealtimeState(manifestKey(s.document_type,s.period),manifest);
     if(!manifestSave?.ok) return {ok:false,error:manifestSave?.error||'MANIFEST_CLOUD_SAVE_FAILED',batch_saved:true,batch_id:batchId};
 
