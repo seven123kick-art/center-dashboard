@@ -255,10 +255,10 @@ const { chromium } = require('playwright');
         {date,headNumber:'SYN-FIELD',worker:'SMOKE WORKER',slips:['SYN-EXACT','SYN-VARIANCE','SYN-WORKER','SYN-SHIPPER']}
       ]}],
       workerSalesRecords:[
-        record('SYN-EXACT',100,'W1'),record('SYN-VARIANCE',100,'W2'),record('SYN-WORKER',0,'W3')
+        record('SYN-EXACT',100,'W1'),record('SYN-VARIANCE',100,'W2'),record('SYN-WORKER',0,'W3'),record('SYN-BLANK',null,'W4')
       ],
       shipperAreaRecords:[
-        record('SYN-EXACT',100,'S1'),record('SYN-VARIANCE',0,'S2'),record('SYN-SHIPPER',0,'S3')
+        record('SYN-EXACT',100,'S1'),record('SYN-VARIANCE',0,'S2'),record('SYN-SHIPPER',0,'S3'),record('SYN-BLANK',0,'S4')
       ]
     });
     snapshot.materialization={current_batches:{DELIVERY_LIST:true,WORKER_SALES:true,SHIPPER_AREA:true,ROUTE_PAYMENT:true}};
@@ -270,7 +270,7 @@ const { chromium } = require('playwright');
     const june=build(snapshot,'202606');
     const diagnostic=june.diagnostics.salesReconciliation;
     const counts=['exact','variance','workerOnly','shipperOnly','neither','unknown'].map(k=>diagnostic[k]);
-    if(!diagnostic.available||JSON.stringify(counts)!=='[1,1,1,1,1,0]')
+    if(!diagnostic.available||JSON.stringify(counts)!=='[1,1,1,1,1,1]')
       throw Error('Canonical builder/ledger reconciliation counts: '+JSON.stringify(diagnostic));
     if(!june.routes.some(r=>r.headNumber==='SYN-FIELD'&&r.profitabilityConfirmed&&r.sales===200&&r.payment===50&&r.margin===150))
       throw Error('Fixture must include a route with confirmed sales/payment/profit');
@@ -294,7 +294,7 @@ const { chromium } = require('playwright');
   await page.evaluate(()=>{window.CANONICAL_ROUTE_LEDGER.buildMonth=async ym=>ym==='202606'?window.__smokeAudit.june:window.__smokeAudit.absent;});
   await page.evaluate(()=>window.ROUTE_ANALYSIS_UI.render());
   const auditText=await auditRegion.textContent();
-  for(const label of ['金額一致 1件','金額不一致 1件','作業者別のみ 1件','荷主別のみ 1件','両帳票なし 1件','判定不能 0件']){
+  for(const label of ['金額一致 1件','金額不一致 1件','作業者別のみ 1件','荷主別のみ 1件','両帳票なし 1件','判定不能 1件']){
     if(!auditText.includes(label))throw Error('Missing reconciliation summary: '+label);
   }
   if(await page.locator('#route-kpi').textContent()!==kpisWithoutAudit)
@@ -303,7 +303,7 @@ const { chromium } = require('playwright');
   await details.locator('summary').evaluate(el=>el.click());
   if(!await details.evaluate(el=>el.open))throw Error('Sales audit details did not open');
   const detailText=await details.textContent();
-  for(const value of ['SYN-VARIANCE','差額（荷主別－作業者別） -100円','作業者別 0円 / 荷主別 未取得','作業者別 未取得 / 荷主別 0円','SYN-NEITHER']){
+  for(const value of ['SYN-VARIANCE','差額（荷主別－作業者別） -100円','作業者別 0円 / 荷主別 未取得','作業者別 未取得 / 荷主別 0円','SYN-NEITHER','SYN-BLANK','金額未確定（空欄・無効値）']){
     if(!detailText.includes(value))throw Error('Missing sales audit detail: '+value);
   }
   if(detailText.includes('SYN-EXACT'))throw Error('Exact match incorrectly included in differences');
@@ -320,13 +320,14 @@ const { chromium } = require('playwright');
   }
   const salesCsv=await readDownload(salesDownloadButton,'sales_reconciliation_202606.csv');
   const salesLines=salesCsv.slice(1).split('\r\n');
-  if(salesLines.length!==5||!salesLines[0].includes('"原票番号","原票ID","荷主コード","帳票存在状況","照合判定","作業者別売上","荷主別売上","差額（荷主別－作業者別）"'))
+  if(salesLines.length!==6||!salesLines[0].includes('"原票番号","原票ID","荷主コード","帳票存在状況","照合判定","作業者別売上","荷主別売上","差額（荷主別－作業者別）"'))
     throw Error('Wrong sales reconciliation CSV header or row count');
   const expectedSuffixes={
     'SYN-VARIANCE':'"BOTH","SOURCE_VARIANCE","100","0","-100"',
     'SYN-WORKER':'"WORKER_ONLY","SINGLE_SOURCE","0","",""',
     'SYN-SHIPPER':'"SHIPPER_ONLY","SINGLE_SOURCE","","0",""',
-    'SYN-NEITHER':'"NEITHER","SINGLE_SOURCE","","",""'
+    'SYN-NEITHER':'"NEITHER","SINGLE_SOURCE","","",""',
+    'SYN-BLANK':'"BOTH","UNKNOWN_AMOUNT","","0",""'
   };
   for(const [slip,suffix] of Object.entries(expectedSuffixes)){
     if(!salesLines.some(l=>l.startsWith('"'+slip+'",')&&l.endsWith(suffix)))
@@ -342,6 +343,65 @@ const { chromium } = require('playwright');
      !allocationLines.some(l=>l.includes('"SYN-NEITHER"')&&l.includes('"割当先未確認"')))
     throw Error('Allocation audit CSV did not preserve same-day assignment evidence');
   console.log('PASS: allocation audit browser CSV download and same-day head evidence');
+
+
+  // Real Excel download: deliberately make legacy buildMonth unusable.
+  // Only the successfully rendered Canonical snapshot may drive the workbook.
+  await page.evaluate(()=>{
+    window.__smokeOriginal.legacyLedger=window.LEDGER;
+    window.LEDGER={...window.LEDGER,buildMonth(){throw Error('Excel attempted legacy ledger');}};
+  });
+  const Xlsx=require('../assets/libs/xlsx.full.min.js');
+  const excelButton=page.locator('button[onclick="ROUTE_ANALYSIS_UI.exportExcel()"]');
+  async function readExcel(){
+    const pending=page.waitForEvent('download',{timeout:15000});
+    await excelButton.evaluate(el=>el.click());
+    const download=await pending;
+    if(!download.suggestedFilename().endsWith('.xlsx'))throw Error('Excel file extension missing');
+    const workbook=Xlsx.read(fs.readFileSync(await download.path()),{type:'buffer'});
+    return Xlsx.utils.sheet_to_json(workbook.Sheets['便別採算'],{header:1,raw:true,defval:''});
+  }
+  const allExcel=await readExcel();
+  const centerExcel=allExcel.find(row=>row[1]==='SYN-CENTER');
+  const fieldExcel=allExcel.find(row=>row[1]==='SYN-FIELD');
+  if(!centerExcel||!fieldExcel||centerExcel[6]!=='未連動'||centerExcel[7]!==50||centerExcel[9]!=='未確定'||
+    fieldExcel[5]!==4||fieldExcel[6]!==200||fieldExcel[7]!==50||fieldExcel[9]!==150||fieldExcel[10]!==75)
+    throw Error('Excel rows differ from Canonical route view: '+JSON.stringify({centerExcel,fieldExcel}));
+  const summaryIndex=allExcel.findIndex(row=>row[0]==='対象便数');
+  if(summaryIndex<0||JSON.stringify(allExcel[summaryIndex+1].slice(0,7))!=='[2,6,200,100,0,150,75]')
+    throw Error('Excel confirmed financial summary mismatch: '+JSON.stringify(allExcel[summaryIndex+1]));
+  // Actual search filter must produce exactly the displayed rows in the workbook.
+  await page.locator('#route-search').evaluate(el=>{el.value='SYN-FIELD';el.dispatchEvent(new Event('input',{bubbles:true}));});
+  await page.waitForFunction(()=>document.querySelector('#route-result-count')?.textContent==='1件'&&document.querySelector('#route-tbody')?.textContent.includes('SYN-FIELD'));
+  const filteredExcel=await readExcel();
+  if(filteredExcel.some(row=>row[1]==='SYN-CENTER')||!filteredExcel.some(row=>row[1]==='SYN-FIELD'))
+    throw Error('Excel filter differs from the current screen');
+  const filteredSummary=filteredExcel.findIndex(row=>row[0]==='対象便数');
+  if(JSON.stringify(filteredExcel[filteredSummary+1].slice(0,7))!=='[1,4,200,50,0,150,75]')
+    throw Error('Filtered Excel summary mismatch');
+  // A month change has begun but its Canonical retrieval has not completed.
+  await page.evaluate(()=>{
+    window.CANONICAL_ROUTE_LEDGER.buildMonth=()=>new Promise(resolve=>{window.__smokeResolveMonth=resolve;});
+    const sel=document.getElementById('route-ym-select');sel.value='202607';
+    window.__smokePendingRender=window.ROUTE_ANALYSIS_UI.render();
+  });
+  await page.waitForFunction(()=>typeof window.__smokeResolveMonth==='function');
+  const unsafeCalls=await page.evaluate(async()=>{
+    const before=window.EXPORT_SERVICE.toExcel;
+    let called=0;
+    window.EXPORT_SERVICE.toExcel=async()=>{called++;};
+    try{await window.ROUTE_ANALYSIS_UI.exportExcel();}finally{window.EXPORT_SERVICE.toExcel=before;}
+    return called;
+  });
+  if(unsafeCalls)throw Error('Previous month Excel exported while another month was loading');
+  await page.evaluate(async()=>{
+    window.__smokeResolveMonth(window.__smokeAudit.absent);
+    await window.__smokePendingRender;
+    document.getElementById('route-search').value='';
+    window.CANONICAL_ROUTE_LEDGER.buildMonth=async ym=>ym==='202606'?window.__smokeAudit.june:window.__smokeAudit.absent;
+    window.LEDGER=window.__smokeOriginal.legacyLedger;
+  });
+  console.log('PASS: real Canonical Excel download, correct rows and summary, filters and loading guard');
 
   // Change month through the actual control; incomplete source must clear prior export.
   await page.locator('#route-ym-select').evaluate(el=>{el.value='202607';el.dispatchEvent(new Event('change',{bubbles:true}));});
